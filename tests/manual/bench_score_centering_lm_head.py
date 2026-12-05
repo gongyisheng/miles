@@ -28,11 +28,12 @@ from miles.backends.training_utils.loss.hub.score_centering_loss import score_ce
 from miles.utils.megatron_bridge_utils import load_auto_bridge
 
 
-def _load_model(checkpoint, *, sequence_length=None, recompute=False):
+def _load_model(checkpoint, *, sequence_length=None, recompute=False, mlp_chunks=1):
     bridge = load_auto_bridge(checkpoint)
     provider = bridge.to_megatron_provider(load_weights=False)
     provider.params_dtype = torch.bfloat16
     provider.bf16 = True
+    provider.mlp_chunks_for_training = mlp_chunks
     provider.gradient_accumulation_fusion = False  # standalone module without Megatron DDP's main_grad buffers
     provider.hidden_dropout = provider.attention_dropout = 0.0
     provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -103,7 +104,7 @@ def _make_replay(opts, model, vocab, *, tile_rows=0):
     return inputs, batch, args
 
 
-def _step(backend, *, model, inputs, batch, args, loss_ready=None, forward_context=None):
+def _step(backend, *, model, inputs, batch, args, loss_ready=None, forward_context=None, backward_context=None):
     active = batch["loss_masks"][0]
     model.zero_grad(set_to_none=True)
     use_head = backend != "torch"
@@ -128,7 +129,8 @@ def _step(backend, *, model, inputs, batch, args, loss_ready=None, forward_conte
     loss, _ = score_centering_loss_function(args, data, output, lambda x: (x * active).sum() / active.sum())
     if loss_ready is not None:
         loss_ready.record()
-    loss.backward()
+    with backward_context if backward_context is not None else nullcontext():
+        loss.backward()
     return loss.detach()
 
 

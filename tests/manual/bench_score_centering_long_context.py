@@ -10,8 +10,9 @@ import gc
 import math
 import random
 import statistics
+import traceback
 from contextlib import nullcontext
-from functools import partial
+from functools import partial, wraps
 from types import SimpleNamespace
 
 import torch
@@ -21,6 +22,7 @@ from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_parallel_state
 from tests.manual.bench_score_centering_lm_head import _load_model, _make_replay, _step
 from tests.manual.score_centering_tiled_vocab import project_tiled_vocab
+from torch.utils.checkpoint import checkpoint
 
 _BACKENDS = {
     "dense": "torch",
@@ -56,6 +58,34 @@ def _offload_checkpoints(length, width):
     return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
 
+def _checkpoint_mlp_chunks(model):
+    # Megatron calls the same MLP once per sequence chunk. During layer recomputation, retaining
+    # every chunk's SwiGLU inputs until backward can exhaust HBM even though each chunk fits.
+    def wrap(forward):
+        @wraps(forward)
+        def run(*args, **kwargs):
+            if not torch.is_grad_enabled():
+                return forward(*args, **kwargs)
+            return checkpoint(forward, *args, use_reentrant=False, **kwargs)
+
+        return run
+
+    for layer in model.decoder.layers:
+        layer.mlp.forward = wrap(layer.mlp.forward)
+
+
+def _offload_recomputed(parameter_storage):
+    def pack(tensor):
+        offload = (
+            tensor.is_cuda
+            and tensor.numel() * tensor.element_size() >= 32 * 1024**2
+            and tensor.untyped_storage().data_ptr() not in parameter_storage
+        )
+        return offload, tensor.detach().cpu() if offload else tensor.detach()
+
+    return torch.autograd.graph.saved_tensors_hooks(pack, lambda saved: saved[1].cuda() if saved[0] else saved[1])
+
+
 def _offload_gradients(model):
     buffers = {}
     seen = set()
@@ -78,7 +108,7 @@ def _offload_gradients(model):
     return seen
 
 
-def _measure_one(key, model, inputs, batch, args, offload):
+def _measure_one(key, model, inputs, batch, args, offload, parameter_storage):
     model.zero_grad(set_to_none=True)
     if key == "dense_chunked":
         args = copy.copy(args)
@@ -97,6 +127,7 @@ def _measure_one(key, model, inputs, batch, args, offload):
         args=args,
         loss_ready=loss_ready,
         forward_context=context,
+        backward_context=_offload_recomputed(parameter_storage) if parameter_storage is not None else None,
     )
     end.record()
     end.synchronize()
@@ -109,7 +140,7 @@ def _measure_one(key, model, inputs, batch, args, offload):
     )
 
 
-def _run_length(opts, model, vocab, length, grad_seen):
+def _run_length(opts, model, vocab, length, grad_seen, parameter_storage):
     replay = SimpleNamespace(checkpoint=opts.checkpoint, tokens=length, support=opts.support)
     inputs, batch, args = _make_replay(replay, model, vocab, tile_rows=512)
     unique = batch["rollout_topk_token_ids"][0].cuda().unique().numel()
@@ -130,7 +161,7 @@ def _run_length(opts, model, vocab, length, grad_seen):
             if grad_seen is not None:
                 grad_seen.clear()
             try:
-                row = _measure_one(key, model, inputs, batch, args, opts.act_offload)
+                row = _measure_one(key, model, inputs, batch, args, opts.act_offload, parameter_storage)
             except RuntimeError as exc:
                 msg = str(exc)
                 if not isinstance(exc, torch.OutOfMemoryError) and not any(
@@ -139,6 +170,8 @@ def _run_length(opts, model, vocab, length, grad_seen):
                 ):
                     raise
                 print("OOM", length, key, msg.splitlines()[0], flush=True)
+                if opts.trace_oom:
+                    traceback.print_exc()
                 failed.add(key)
             if key in failed:
                 model.zero_grad(set_to_none=True)
@@ -172,11 +205,25 @@ def main():
     parser.add_argument("--warm", type=int, default=1)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--recompute", action="store_true")
+    parser.add_argument(
+        "--mlp-chunks", type=int, default=1, help="Split each pointwise training MLP along its token dimension."
+    )
+    parser.add_argument(
+        "--checkpoint-mlp-chunks", action="store_true", help="Recompute each MLP chunk independently during backward."
+    )
+    parser.add_argument(
+        "--offload-recomputed",
+        action="store_true",
+        help="Move large activations saved during layer recomputation to the CPU.",
+    )
+    parser.add_argument("--trace-oom", action="store_true", help="Print the call stack for an allocation failure.")
     parser.add_argument("--act-offload", action="store_true", help="Store layer checkpoints on the CPU.")
     parser.add_argument(
         "--grad-offload", action="store_true", help="Move completed parameter gradients to FP32 CPU buffers."
     )
     opts = parser.parse_args()
+    if opts.mlp_chunks < 1:
+        parser.error("--mlp-chunks must be positive")
     if min(opts.lengths) < 2 or opts.support < 1 or opts.warm < 0 or opts.repeat < 1:
         parser.error("lengths must be >=2, support and repeat positive, and warm nonnegative")
     for key in opts.keys:
@@ -195,11 +242,18 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-    model, vocab = _load_model(opts.checkpoint, sequence_length=max(opts.lengths), recompute=opts.recompute)
+    model, vocab = _load_model(
+        opts.checkpoint, sequence_length=max(opts.lengths), recompute=opts.recompute, mlp_chunks=opts.mlp_chunks
+    )
     print("MODEL", type(model).__name__, sum(p.numel() for p in model.parameters()), "params", flush=True)
+    if opts.checkpoint_mlp_chunks:
+        _checkpoint_mlp_chunks(model)
+    parameter_storage = (
+        {p.untyped_storage().data_ptr() for p in model.parameters()} if opts.offload_recomputed else None
+    )
     grad_seen = _offload_gradients(model) if opts.grad_offload else None
     for length in opts.lengths:
-        _run_length(opts, model, vocab, length, grad_seen)
+        _run_length(opts, model, vocab, length, grad_seen, parameter_storage)
         model.zero_grad(set_to_none=True)
         gc.collect()
         torch.cuda.empty_cache()

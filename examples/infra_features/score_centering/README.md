@@ -120,6 +120,26 @@ torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_long
 
 The benchmark prints complete model forward and backward time, peak allocated GPU memory, and the SC loss. It builds the replay's full-vocabulary top-k in tiles outside the timed step. If the dense run exhausts GPU memory, it tries the native dense projection with the SC loss split over 4,096 rows, then a full-vocabulary projection tiled over 4,096 rows. When the combined block weight matrices exceed device memory, it also times the same block-local vocabularies one block at a time (the `stream` result). The log identifies each measured backend. For large runs on one GPU, `--act-offload` stores layer checkpoints on the CPU and `--grad-offload` moves completed parameter gradients to CPU FP32 buffers. These transfers are included in the timings.
 
+If the MLP runs out of memory during layer recomputation, pass `--mlp-chunks 16 --checkpoint-mlp-chunks` to split it along the token dimension and recompute each chunk during backward. The benchmark can also move large tensors saved during recomputation to CPU with `--offload-recomputed`. Use the same memory settings for the candidate and baseline. `--trace-oom` prints the failing allocation's call stack. A nonfinite SC loss invalidates the run.
+
+#### Single-H200 results
+
+Each measurement covers the model forward, filtered-support SC loss and full backward on one causal sequence, with a fixed top-128 replay. Throughput gain is the median full-vocabulary time divided by the median per-position time, minus one. Rollout and the optimizer step are outside the timing window.
+
+| Sequence | Qwen3-4B throughput gain | Qwen3.8-27B full vocab → per-position, seconds | Qwen3.8-27B throughput gain |
+|---:|---:|---:|---:|
+| 2K | +3.89% | 0.798 → 0.777 | +2.69% |
+| 4K | +5.82% | 1.519 → 1.479 | +2.70% |
+| 8K | +5.18% | 3.022 → 2.942 | +2.74% |
+| 32K | +2.29% | 13.423 → 13.081 | +2.62% |
+| 64K | +1.64% | 31.264 → 30.629 | +2.07% |
+| 128K | +1.23% | 178.791 → 175.914 | +1.64% |
+| 256K | +0.45% | Nonfinite hidden states | — |
+
+The 4B 2K–8K runs used 31 timed iterations. The 4B 256K and 27B 128K runs used two, and the remaining successful runs used three. The baseline uses a native full-vocabulary GEMM where it fits, and tiles the full vocabulary over positions for 4B at 128K–256K and 27B at 64K–128K. The 27B 128K comparison offloads layer checkpoints and gradients to the CPU on both paths. The 4B runs above its native 40,960-token window extend positions with the checkpoint's RoPE frequencies for timing.
+
+At 27B 256K, layer checkpointing plus CPU offload exhausted HBM. Additional MLP chunk checkpointing let backward finish, but the loss was NaN. An independent backbone-only forward first observed nonfinite values at the input to decoder layer 6's GatedDeltaNet output projection when sampling positions throughout each layer. A complete scan found nonfinite hidden states at 130,431 of the 262,143 prediction positions before the LM head.
+
 Training logs include `sc_correction`, `sc_train_head_mass`, `sc_rollout_head_mass`, `sc_tail_ratio`, `sc_importance_weight`, `train_rollout_kl`, and `train_rollout_logprob_abs_diff`, under the usual `train/` namespace. Small head mass means more of the distribution is approximated by the tail model. Large tail ratios indicate a substantial mismatch in remaining mass.
 For filtered sampling, the head covers the full support, so both head masses and the tail ratio should be approximately one.
 
