@@ -105,7 +105,7 @@ Custom rollout producers must supply these fields with probabilities from the ac
 
 ## Metrics and verification
 
-Compare full-vocabulary, per-position, and block-local vocabulary projections on a single GPU with a local Qwen3-4B checkpoint:
+Compare full-vocabulary, per-position, and block-local vocabulary projections on a single GPU with a local Qwen3-4B checkpoint.
 
 ```bash
 torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_lm_head.py /models/Qwen3-4B \
@@ -113,6 +113,15 @@ torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_lm_h
 ```
 
 Block sizes count consecutive response positions. The benchmark forms the union of the primary and support token IDs within each block and projects its hidden rows onto that vocabulary. The SC loss still normalizes each position over its own recorded support. The trainer uses the per-position projection.
+
+Time a single long sequence through the full language model with layer activation checkpointing.
+
+```bash
+torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_long_context.py /models/Qwen3.8-27B \
+    --lengths 32768 65536 --recompute --keys dense indexed block1024 union --warm 1 --repeat 3
+```
+
+The benchmark prints complete model forward and backward time, peak allocated GPU memory, and the SC loss. It builds the replay's full-vocabulary top-k in tiles outside the timed step. If the dense run exhausts GPU memory, it tries the native dense projection with the SC loss split over 4,096 rows, then a full-vocabulary projection tiled over 4,096 rows. When the combined block weight matrices exceed device memory, it also times the same block-local vocabularies one block at a time (the `stream` result). The log identifies each measured backend. For large runs on one GPU, `--act-offload` stores layer checkpoints on the CPU and `--grad-offload` moves completed parameter gradients to CPU FP32 buffers. These transfers are included in the timings.
 
 Training logs include `sc_correction`, `sc_train_head_mass`, `sc_rollout_head_mass`, `sc_tail_ratio`, `sc_importance_weight`, `train_rollout_kl`, and `train_rollout_logprob_abs_diff`, under the usual `train/` namespace. Small head mass means more of the distribution is approximated by the tail model. Large tail ratios indicate a substantial mismatch in remaining mass.
 For filtered sampling, the head covers the full support, so both head masses and the tail ratio should be approximately one.

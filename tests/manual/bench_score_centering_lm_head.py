@@ -8,6 +8,7 @@ Add --compare-vocab-union for one GEMM over the whole union, or --vocab-block-ro
 
 import argparse
 import statistics
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from miles.backends.training_utils.loss.hub.score_centering_loss import score_ce
 from miles.utils.megatron_bridge_utils import load_auto_bridge
 
 
-def _load_model(checkpoint):
+def _load_model(checkpoint, *, sequence_length=None, recompute=False):
     bridge = load_auto_bridge(checkpoint)
     provider = bridge.to_megatron_provider(load_weights=False)
     provider.params_dtype = torch.bfloat16
@@ -35,25 +36,46 @@ def _load_model(checkpoint):
     provider.gradient_accumulation_fusion = False  # standalone module without Megatron DDP's main_grad buffers
     provider.hidden_dropout = provider.attention_dropout = 0.0
     provider._pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    if sequence_length is not None:
+        provider.seq_length = max(sequence_length, provider.seq_length)
+    if recompute:
+        provider.recompute_granularity = "full"
+        provider.recompute_method = "uniform"
+        provider.recompute_num_layers = 1
+    # The SC objective scores the next token with the language model.
+    provider.mtp_num_layers = None
     provider.finalize()
-    model = provider.provide().to("cuda", dtype=torch.bfloat16)
-    bridge.load_hf_weights([model])
+    # Qwen3.8's VL provider forwards both stage flags verbatim to its language model.
+    wrapper = provider.provide(pre_process=True, post_process=True).to("cuda", dtype=torch.bfloat16)
+    bridge.load_hf_weights([wrapper])
+    model = getattr(wrapper, "language_model", wrapper)
+    assert model.pre_process and model.post_process and model.embedding is not None and model.output_layer is not None
     model.train()
     model.role = "actor"
     return model, provider.vocab_size
 
 
 @torch.no_grad()
-def _make_replay(opts, model, vocab):
+def _make_replay(opts, model, vocab, *, tile_rows=0):
     tokenizer = AutoTokenizer.from_pretrained(opts.checkpoint)
     text = (Path(opts.checkpoint) / "README.md").read_text()
     pattern = tokenizer.encode(text, add_special_tokens=False)
     tokens = torch.tensor((pattern * (opts.tokens // len(pattern) + 1))[: opts.tokens], device="cuda")
     positions = torch.arange(opts.tokens, device="cuda").unsqueeze(0)
+    if model.position_embedding_type == "mrope":
+        # All three position axes are identical for a text-only input.
+        positions = positions.unsqueeze(0).expand(3, -1, -1).contiguous()
     inputs = dict(input_ids=tokens.unsqueeze(0), position_ids=positions, attention_mask=None)
-    logits = model(**inputs)[0, :-1, :vocab]
-    values, support = logits.topk(opts.support)
-    del logits
+    if tile_rows:
+        kwargs, head = lm_head_forward_kwargs(SimpleNamespace(log_probs_backend="fused_lm_head"), [model])
+        hidden = model(**inputs, **kwargs)[0, :-1]
+        chunks = [head.project(chunk)[:, :vocab].topk(opts.support) for chunk in hidden.split(tile_rows)]
+        values = torch.cat([chunk.values for chunk in chunks])
+        support = torch.cat([chunk.indices for chunk in chunks])
+    else:
+        logits = model(**inputs)[0, :-1, :vocab]
+        values, support = logits.topk(opts.support)
+        del logits
     # A fixed behavior distribution different from the trainer. Train only on in-support targets.
     log_q = (values.float() / 1.15).log_softmax(-1)
     matches = support == tokens[1:, None]
@@ -81,14 +103,15 @@ def _make_replay(opts, model, vocab):
     return inputs, batch, args
 
 
-def _step(backend, *, model, inputs, batch, args, loss_ready=None):
+def _step(backend, *, model, inputs, batch, args, loss_ready=None, forward_context=None):
     active = batch["loss_masks"][0]
     model.zero_grad(set_to_none=True)
     use_head = backend != "torch"
     kwargs, head = lm_head_forward_kwargs(
         SimpleNamespace(log_probs_backend="fused_lm_head" if use_head else "torch"), [model]
     )
-    output = model(**inputs, **kwargs)
+    with forward_context if forward_context is not None else nullcontext():
+        output = model(**inputs, **kwargs)
     if backend == "fp32_reference":
         # Round the FP32 projection to the model's output dtype. Keep GEMM accumulation fp32 in both directions.
         weight = head.output_weight if head.output_weight is not None else head.output_layer.weight
@@ -96,6 +119,8 @@ def _step(backend, *, model, inputs, batch, args, loss_ready=None):
         if head.scale_logits is not None:
             output = head.scale_logits(output)
         head = None
+    elif callable(backend):
+        head = SimpleNamespace(project_selected=partial(backend, head))
     elif backend == "vocab_union" or isinstance(backend, int):
         block_rows = None if backend == "vocab_union" else backend
         head = SimpleNamespace(project_selected=partial(project_block_vocab, head, block_rows))
@@ -225,9 +250,15 @@ def main():
     parser.add_argument("--support", type=int, default=128)
     parser.add_argument("--iterations", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--recompute", action="store_true", help="Checkpoint every decoder layer during training.")
+    parser.add_argument(
+        "--replay-tile-rows", type=int, default=0, help="Build the replay's full-vocab top-k a tile at a time."
+    )
     parser.add_argument("--compare-vocab-union", action="store_true")
     parser.add_argument("--vocab-block-rows", type=int, nargs="+", default=[])
     opts = parser.parse_args()
+    if opts.replay_tile_rows < 0:
+        parser.error("--replay-tile-rows must be nonnegative")
     if any(size < 1 for size in opts.vocab_block_rows):
         parser.error("--vocab-block-rows must be positive")
     dist.init_process_group("nccl")
@@ -238,8 +269,8 @@ def main():
     make_parallel_state()
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-    model, vocab = _load_model(opts.checkpoint)
-    inputs, batch, args = _make_replay(opts, model, vocab)
+    model, vocab = _load_model(opts.checkpoint, sequence_length=opts.tokens, recompute=opts.recompute)
+    inputs, batch, args = _make_replay(opts, model, vocab, tile_rows=opts.replay_tile_rows)
     step = partial(_step, model=model, inputs=inputs, batch=batch, args=args)
     vocab_backends = tuple(dict.fromkeys(opts.vocab_block_rows))
     if opts.compare_vocab_union:
