@@ -54,16 +54,24 @@ class LMHeadContext:
         weight = self.output_weight if self.output_weight is not None else layer.weight
         group = layer.tp_group
         sharded = group is not None and group.size() > 1
+        model_dtype = hidden_rows.dtype
         local_ids = ids
+        if sharded or layer.bias is not None:
+            # Retain FP32 partials through the bias addition and TP reductions in both directions.
+            hidden_rows = hidden_rows.float()
         if sharded:
             local_ids = ids - group.rank() * weight.size(0)
             hidden_rows = copy_to_tensor_model_parallel_region(hidden_rows, group)
-        scores = selected_linear(hidden_rows, weight, local_ids)
+        main_grad = None
+        if torch.is_grad_enabled() and weight.requires_grad and hasattr(weight, "grad_added_to_main_grad"):
+            main_grad = weight.main_grad
+        scores = selected_linear(hidden_rows, weight, local_ids, main_grad=main_grad)
         if layer.bias is not None:
             local = (local_ids >= 0) & (local_ids < weight.size(0))
-            scores = scores + torch.where(local, layer.bias[local_ids.clamp(0, weight.size(0) - 1)], 0)
+            scores = scores + torch.where(local, layer.bias.float()[local_ids.clamp(0, weight.size(0) - 1)], 0)
         if sharded:
             scores = reduce_from_tensor_model_parallel_region(scores, group)
+        scores = scores.to(model_dtype)
         return self.scale_logits(scores) if self.scale_logits is not None else scores
 
 

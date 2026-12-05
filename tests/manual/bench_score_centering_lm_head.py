@@ -3,6 +3,7 @@
 torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_lm_head.py /models/Qwen3-4B --tokens 4096
 
 Replays one fixed teacher-forced sequence and its filtered top-k support. No optimizer or rollout is timed.
+Add --compare-vocab-union for one GEMM over the whole union, or --vocab-block-rows 8 32 128 for per-block unions.
 """
 
 import argparse
@@ -18,6 +19,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_parallel_state
 from tests.fast.fixtures.score_centering_fixtures import _args
+from tests.manual.score_centering_block_gemm import project_block_vocab
 from transformers import AutoTokenizer
 
 from miles.backends.megatron_utils.lm_head import lm_head_forward_kwargs
@@ -82,7 +84,7 @@ def _make_replay(opts, model, vocab):
 def _step(backend, *, model, inputs, batch, args, loss_ready=None):
     active = batch["loss_masks"][0]
     model.zero_grad(set_to_none=True)
-    use_head = backend in ("fused_lm_head", "fp32_reference")
+    use_head = backend != "torch"
     kwargs, head = lm_head_forward_kwargs(
         SimpleNamespace(log_probs_backend="fused_lm_head" if use_head else "torch"), [model]
     )
@@ -94,6 +96,9 @@ def _step(backend, *, model, inputs, batch, args, loss_ready=None):
         if head.scale_logits is not None:
             output = head.scale_logits(output)
         head = None
+    elif backend == "vocab_union" or isinstance(backend, int):
+        block_rows = None if backend == "vocab_union" else backend
+        head = SimpleNamespace(project_selected=partial(project_block_vocab, head, block_rows))
     data = batch if head is None else dict(batch, lm_head=head)
     loss, _ = score_centering_loss_function(args, data, output, lambda x: (x * active).sum() / active.sum())
     if loss_ready is not None:
@@ -138,7 +143,7 @@ def _compare(model, reference):
     return (diff_sq / ref_sq) ** 0.5
 
 
-def _verify(opts, model, step, active):
+def _verify(opts, model, step, active, vocab_backends=()):
     torch.backends.cuda.matmul.allow_tf32 = False
     gold_loss = step("fp32_reference")
     gold = _snapshot(model)
@@ -159,10 +164,15 @@ def _verify(opts, model, step, active):
     torch.testing.assert_close(loss, dense_loss, rtol=0.005, atol=0.0005)
     # Compare the BF16 implementation against the measured BF16 dense baseline's error on the same graph.
     assert selected_error <= max(0.002, 1.5 * dense_error) and pair_error < 0.02
+    for backend in vocab_backends:
+        union_loss = step(backend)
+        print(f"vocab union {backend} vs dense, union_loss={union_loss.item():.8g}", flush=True)
+        torch.testing.assert_close(union_loss, dense_loss, rtol=0.005, atol=0.0005)
+        assert _compare(model, dense) < 0.02
 
 
-def _measure(opts, model, step):
-    times = {"torch": [], "fused_lm_head": []}
+def _measure(opts, model, step, backends=("torch", "fused_lm_head")):
+    times = {key: [] for key in backends}
     peaks = {key: [] for key in times}
     head_forward = {key: [] for key in times}
     head_backward = {key: [] for key in times}
@@ -175,7 +185,9 @@ def _measure(opts, model, step):
 
     hook = model.decoder.register_forward_hook(mark_decoder_output)
     for i in range(opts.warmup + opts.iterations):
-        for backend in list(times) if i % 2 == 0 else reversed(times):
+        offset = i % len(backends)
+        order = backends[offset:] + backends[:offset]
+        for backend in reversed(order) if len(backends) > 2 and (i // len(backends)) % 2 else order:
             model.zero_grad(set_to_none=True)
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -207,18 +219,36 @@ def main():
     parser.add_argument("--support", type=int, default=128)
     parser.add_argument("--iterations", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--compare-vocab-union", action="store_true")
+    parser.add_argument("--vocab-block-rows", type=int, nargs="+", default=[])
     opts = parser.parse_args()
+    if any(size < 1 for size in opts.vocab_block_rows):
+        parser.error("--vocab-block-rows must be positive")
     dist.init_process_group("nccl")
     assert dist.get_world_size() == 1
     torch.cuda.set_device(0)
     parallel_state.initialize_model_parallel()
     model_parallel_cuda_manual_seed(42)
     make_parallel_state()
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     model, vocab = _load_model(opts.checkpoint)
     inputs, batch, args = _make_replay(opts, model, vocab)
     step = partial(_step, model=model, inputs=inputs, batch=batch, args=args)
-    _verify(opts, model, step, batch["loss_masks"][0])
-    _measure(opts, model, step)
+    vocab_backends = tuple(dict.fromkeys(opts.vocab_block_rows))
+    if opts.compare_vocab_union:
+        vocab_backends += ("vocab_union",)
+    if vocab_backends:
+        targets = inputs["input_ids"][0, 1:, None].cpu()
+        ids = torch.cat((targets, batch["rollout_topk_token_ids"][0]), dim=1)
+        for backend in vocab_backends:
+            size = len(ids) if backend == "vocab_union" else backend
+            widths = [chunk.unique().numel() for chunk in ids.split(size)]
+            print(
+                f"block={size} groups={len(widths)} mean_vocab={statistics.mean(widths):.1f} max_vocab={max(widths)}"
+            )
+    _verify(opts, model, step, batch["loss_masks"][0], vocab_backends)
+    _measure(opts, model, step, ("torch", *vocab_backends, "fused_lm_head"))
     dist.destroy_process_group()
 
 

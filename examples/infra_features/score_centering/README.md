@@ -74,6 +74,8 @@ For support replay without reference KL, the trainer gathers only sampled and su
 
 On Megatron with filtered sampling, `--log-probs-backend fused_lm_head` projects the final hidden states onto the sampled and support token weights directly. This avoids forming the full-vocabulary logits. Unfiltered top-k recording needs the trainer tail mass and uses the regular logits path.
 
+The selective projection accumulates dot products and both gradients in FP32. Megatron DDP adds each token's output-weight gradient directly to its FP32 main gradient, including when the input and output weights are tied. Use `--accumulate-allreduce-grads-in-fp32` for this path.
+
 ## Rollout and data contract
 
 Native SGLang generation, the legacy rollout path, and both session-server versions request candidate probabilities at generation time when `--rollout-top-logprobs-num` is positive. Miles derives the logprob mode at startup from `--rollout-top-p` and `--rollout-top-k`. On these training requests, the configured count and derived mode override any client-supplied `top_logprobs`, `top_logprobs_num`, or `sampling_logprobs_mode`. A count of zero disables candidate recording without requesting support-wide probabilities. Training requests ask for the unfiltered candidates as base64 `[n, K]` arrays (`output_top_logprobs_{val,idx}_flat_b64`) and for the sampling support as base64 flat arrays (`output_token_sampling_mask_flat_b64`, `output_token_sampling_mask_row_lengths_b64`, `output_token_sampling_logprobs_flat_b64`) instead of nested rows; Miles rejects nested rows. Each `Sample` carries:
@@ -99,6 +101,15 @@ Custom rollout producers must supply these fields with probabilities from the ac
 - Retaining `k=128` uses about 1 KiB per response position for the two arrays, before transport overhead. Eligible support-mode training batches replace the duplicate ID array with one int32 count per response position, saving `4 * (k - 1)` bytes per position in training transport and storage. Source Samples and session payloads keep the original storage cost. Larger `k` improves the unfiltered tail approximation at additional storage and compute cost.
 
 ## Metrics and verification
+
+Compare full-vocabulary, per-position, and block-local vocabulary projections on a single GPU with a local Qwen3-4B checkpoint:
+
+```bash
+torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_lm_head.py /models/Qwen3-4B \
+    --tokens 4096 --support 128 --compare-vocab-union --vocab-block-rows 4 8 16 32 64 128 256 512 1024 2048
+```
+
+Block sizes count consecutive response positions. The benchmark forms the union of the primary and support token IDs within each block and projects its hidden rows onto that vocabulary. The SC loss still normalizes each position over its own recorded support. The trainer uses the per-position projection.
 
 Training logs include `sc_correction`, `sc_train_head_mass`, `sc_rollout_head_mass`, `sc_tail_ratio`, `sc_importance_weight`, `train_rollout_kl`, and `train_rollout_logprob_abs_diff`, under the usual `train/` namespace. Small head mass means more of the distribution is approximated by the tail model. Large tail ratios indicate a substantial mismatch in remaining mass.
 For filtered sampling, the head covers the full support, so both head masses and the tail ratio should be approximately one.
