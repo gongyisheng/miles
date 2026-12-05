@@ -173,6 +173,8 @@ def _verify(opts, model, step, active, vocab_backends=()):
 
 def _measure(opts, model, step, backends=("torch", "fused_lm_head")):
     times = {key: [] for key in backends}
+    forward = {key: [] for key in times}
+    backward = {key: [] for key in times}
     peaks = {key: [] for key in times}
     head_forward = {key: [] for key in times}
     head_backward = {key: [] for key in times}
@@ -198,6 +200,8 @@ def _measure(opts, model, step, backends=("torch", "fused_lm_head")):
             torch.cuda.synchronize()
             if i >= opts.warmup:
                 times[backend].append(start.elapsed_time(end))
+                forward[backend].append(start.elapsed_time(loss_ready))
+                backward[backend].append(loss_ready.elapsed_time(end))
                 peaks[backend].append(torch.cuda.max_memory_allocated() / 2**30)
                 head_forward[backend].append(hidden_ready.elapsed_time(loss_ready))
                 head_backward[backend].append(loss_ready.elapsed_time(hidden_grad_ready))
@@ -205,6 +209,8 @@ def _measure(opts, model, step, backends=("torch", "fused_lm_head")):
     for backend in times:
         print(
             f"{backend}: median_ms={statistics.median(times[backend]):.2f} peak_GiB={max(peaks[backend]):.2f} "
+            f"model_fwd_ms={statistics.median(forward[backend]):.2f} "
+            f"model_bwd_ms={statistics.median(backward[backend]):.2f} "
             f"head_and_loss_fwd_ms={statistics.median(head_forward[backend]):.2f} "
             f"head_and_loss_bwd_ms={statistics.median(head_backward[backend]):.2f} "
             f"timings_ms={[round(t, 2) for t in times[backend]]}",
