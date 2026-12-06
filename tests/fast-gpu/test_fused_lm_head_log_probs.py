@@ -23,11 +23,14 @@ from tests.fast.backends.training_utils.loss.loss_test_utils import (
     make_parallel_state,
 )
 from tests.fast.dist_utils import find_free_port
+from tests.fast.fixtures.score_centering_fixtures import _args as score_centering_args
 
+from miles.backends.megatron_utils.lm_head import LMHeadContext
 from miles.backends.training_utils.loss.hub.fused_log_probs import (
     fused_lm_head_log_probs_and_entropy,
     fused_log_probs_and_entropy,
 )
+from miles.backends.training_utils.loss.hub.score_centering_loss import score_candidates
 from miles.backends.training_utils.loss.objective import loss_function
 
 _WORLD_SIZE = 2
@@ -225,6 +228,76 @@ def test_losses_match_the_fused_backend_on_the_projected_logits(nccl_world, qkv_
     grad_tol = dict(rtol=1e-4, atol=1e-4) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(hidden_grad, ref_hidden_grad, **grad_tol)
     torch.testing.assert_close(weight_grad, ref_weight_grad, **grad_tol)
+
+
+def test_score_centering_projected_support_matches_dense_head(nccl_world):
+    make_parallel_state()
+    args = score_centering_args(vocab_size=257, use_sampling_support_replay=True, entropy_coef=0.03)
+    gen = torch.Generator(device="cuda").manual_seed(12)
+    hidden = torch.randn(4, 95, device="cuda", generator=gen, requires_grad=True)
+    # The tied weight is supplied separately from the output layer.
+    weight = torch.randn(257, 95, device="cuda", generator=gen, requires_grad=True)
+    head = LMHeadContext(output_layer=SimpleNamespace(tp_group=None, bias=None), output_weight=weight)
+    ids = torch.tensor([[3, 3, 5, -1], [5, 3, 5, 11], [7, -1, -1, -1], [2, 2, -1, -1]], device="cuda")
+    upstream = torch.randn(ids.shape, device="cuda", generator=gen)
+
+    def evaluate(project):
+        output = hidden if project else hidden @ weight.T
+        scored = score_candidates(args, output, ids, chunk_size=-1, lm_head=head if project else None)
+        loss = (scored["selected"] * upstream).sum() - 0.03 * scored["entropy"].sum()
+        return scored, torch.autograd.grad(loss, (hidden, weight))
+
+    ref, ref_grads = evaluate(False)
+    actual, grads = evaluate(True)
+    torch.testing.assert_close(actual, ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(grads, ref_grads, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize(
+    ("rows", "hidden_size", "train_hidden", "train_weight"),
+    [(25, 4101, True, True), (25, 37, True, False), (25, 37, False, True), (0, 37, True, True)],
+)
+def test_selected_linear_accumulates_only_local_weight_rows(nccl_world, rows, hidden_size, train_hidden, train_weight):
+    from miles.kernels.embedding.selected_linear import selected_linear
+
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    hidden = torch.randint(-2, 3, (rows, hidden_size), device="cuda", generator=gen).bfloat16()
+    weight = torch.randint(-2, 3, (13, hidden_size), device="cuda", generator=gen).bfloat16()
+    ids = torch.tensor([1, 3, 1, -19, 21, -1], device="cuda").repeat(rows, 1)
+    upstream = torch.randint(-2, 3, ids.shape, device="cuda", generator=gen).bfloat16()
+    hidden.requires_grad_(train_hidden)
+    weight.requires_grad_(train_weight)
+    inputs = tuple(p for p in (hidden, weight) if p.requires_grad)
+
+    actual = selected_linear(hidden, weight, ids)
+    dense = (hidden.float() @ weight.float().T).bfloat16()
+    valid = (ids >= 0) & (ids < len(weight))
+    expected = dense.gather(1, ids.clamp(0, len(weight) - 1)).masked_fill(~valid, 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, inputs, upstream), atol=0, rtol=0
+    )
+
+
+def test_tied_selected_head_preserves_sub_bf16_updates_in_main_grad(nccl_world):
+    weight = torch.nn.Parameter(torch.ones(4, 3, device="cuda", dtype=torch.bfloat16))
+    weight.main_grad = torch.full_like(weight, 256, dtype=torch.float32)
+    weight.grad_added_to_main_grad = False
+    head = LMHeadContext(output_layer=SimpleNamespace(tp_group=None, bias=None), output_weight=weight)
+    hidden = torch.tensor([256.0, 0.25, 0.25], device="cuda", dtype=weight.dtype)[:, None].expand(-1, 3)
+    ids = torch.ones(3, 1, dtype=torch.long, device="cuda")
+    for microbatch in range(1, 3):
+        (head.project_selected(hidden, ids).float().sum() + weight[1].float().sum() * 0.5).backward()
+        # Only the embedding contribution reaches the ordinary leaf hook.
+        torch.testing.assert_close(weight.grad[1], torch.full_like(weight.grad[1], 0.5), rtol=0, atol=0)
+        weight.main_grad.add_(weight.grad)
+        weight.grad = None
+        expected = torch.full_like(weight.main_grad, 256)
+        expected[1] += microbatch * (256.5 + 0.5)
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    weight.main_grad = weight.main_grad.bfloat16()
+    with pytest.raises(ValueError, match="FP32 main_grad"):
+        head.project_selected(hidden, ids)
 
 
 def _tp_worker(rank: int, world_size: int, port: int, padding: int) -> None:

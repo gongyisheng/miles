@@ -75,6 +75,10 @@ The first row is the sampler under filtering and the second the sampler without 
 
 For support replay without reference KL, the trainer gathers only sampled and support logits, normalizes over that support, and saves activations proportional to the candidate count rather than the vocabulary size. Other paths retain full-vocabulary normalization, reducing normalization scalars and selected logits across tensor-parallel ranks. It excludes padded vocabulary entries and computes probabilities in float32 for BF16/FP16 models. `--log-probs-chunk-size` controls the temporary computation size; `--recompute-loss-function` can trade computation for saved activations. No full vocabulary is gathered across ranks.
 
+On Megatron with filtered sampling, `--log-probs-backend fused_lm_head` projects the final hidden states onto the sampled and support token weights directly. This avoids forming the full-vocabulary logits. Unfiltered top-k recording needs the trainer tail mass and uses the regular logits path.
+
+The selective projection accumulates dot products and both gradients in FP32. Megatron DDP adds each token's output-weight gradient directly to its FP32 main gradient, including when the input and output weights are tied. Use `--accumulate-allreduce-grads-in-fp32` for this path.
+
 ## Rollout and data contract
 
 Native SGLang generation, the legacy rollout path, and both session-server versions request candidate probabilities at generation time when `--rollout-top-logprobs-num` is positive. Miles derives the logprob mode at startup from `--rollout-top-p` and `--rollout-top-k`. On these training requests, the configured count and derived mode override any client-supplied `top_logprobs`, `top_logprobs_num`, or `sampling_logprobs_mode`. A count of zero disables candidate recording without requesting support-wide probabilities. Training requests ask for the unfiltered candidates as base64 `[n, K]` arrays (`output_top_logprobs_{val,idx}_flat_b64`) and for the sampling support as base64 flat arrays (`output_token_sampling_mask_flat_b64`, `output_token_sampling_mask_row_lengths_b64`, `output_token_sampling_logprobs_flat_b64`) instead of nested rows; Miles rejects nested rows. Each `Sample` carries:
@@ -100,6 +104,44 @@ Custom rollout producers must supply these fields with probabilities from the ac
 - Retaining `k=128` uses about 1 KiB per response position for the two arrays, before transport overhead. Eligible support-mode training batches replace the duplicate ID array with one int32 count per response position, saving `4 * (k - 1)` bytes per position in training transport and storage. Source Samples and session payloads keep the original storage cost. Larger `k` improves the unfiltered tail approximation at additional storage and compute cost.
 
 ## Metrics and verification
+
+Compare full-vocabulary, per-position, and block-local vocabulary projections on a single GPU with a local Qwen3-4B checkpoint.
+
+```bash
+torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_lm_head.py /models/Qwen3-4B \
+    --tokens 4096 --support 128 --compare-vocab-union --vocab-block-rows 4 8 16 32 64 128 256 512 1024 2048
+```
+
+Block sizes count consecutive response positions. The benchmark forms the union of the primary and support token IDs within each block and projects its hidden rows onto that vocabulary. The SC loss still normalizes each position over its own recorded support. The trainer uses the per-position projection.
+
+Time a single long sequence through the full language model with layer activation checkpointing.
+
+```bash
+torchrun --standalone --nproc-per-node=1 tests/manual/bench_score_centering_long_context.py /models/Qwen3.8-27B \
+    --lengths 32768 65536 --recompute --keys dense indexed block1024 union --warm 1 --repeat 3
+```
+
+The benchmark prints complete model forward and backward time, peak allocated GPU memory, and the SC loss. It builds the replay's full-vocabulary top-k in tiles outside the timed step. If the dense run exhausts GPU memory, it tries the native dense projection with the SC loss split over 4,096 rows, then a full-vocabulary projection tiled over 4,096 rows. When the combined block weight matrices exceed device memory, it also times the same block-local vocabularies one block at a time (the `stream` result). The log identifies each measured backend. For large runs on one GPU, `--act-offload` stores layer checkpoints on the CPU and `--grad-offload` moves completed parameter gradients to CPU FP32 buffers. These transfers are included in the timings.
+
+If the MLP runs out of memory during layer recomputation, pass `--mlp-chunks 16 --checkpoint-mlp-chunks` to split it along the token dimension and recompute each chunk during backward. The benchmark can also move large tensors saved during recomputation to CPU with `--offload-recomputed`. Use the same memory settings for the candidate and baseline. `--trace-oom` prints the failing allocation's call stack. A nonfinite SC loss invalidates the run.
+
+#### Single-H200 results
+
+Each measurement covers the model forward, filtered-support SC loss and full backward on one causal sequence, with a fixed top-128 replay. Throughput gain is the median full-vocabulary time divided by the median per-position time, minus one. Rollout and the optimizer step are outside the timing window.
+
+| Sequence | Qwen3-4B throughput gain | Qwen3.8-27B full vocab → per-position, seconds | Qwen3.8-27B throughput gain |
+|---:|---:|---:|---:|
+| 2K | +3.89% | 0.798 → 0.777 | +2.69% |
+| 4K | +5.82% | 1.519 → 1.479 | +2.70% |
+| 8K | +5.18% | 3.022 → 2.942 | +2.74% |
+| 32K | +2.29% | 13.423 → 13.081 | +2.62% |
+| 64K | +1.64% | 31.264 → 30.629 | +2.07% |
+| 128K | +1.23% | 178.791 → 175.914 | +1.64% |
+| 256K | +0.45% | Nonfinite hidden states | — |
+
+The 4B 2K–8K runs used 31 timed iterations. The 4B 256K and 27B 128K runs used two, and the remaining successful runs used three. The baseline uses a native full-vocabulary GEMM where it fits, and tiles the full vocabulary over positions for 4B at 128K–256K and 27B at 64K–128K. The 27B 128K comparison offloads layer checkpoints and gradients to the CPU on both paths. The 4B runs above its native 40,960-token window extend positions with the checkpoint's RoPE frequencies for timing.
+
+At 27B 256K, layer checkpointing plus CPU offload exhausted HBM. Additional MLP chunk checkpointing let backward finish, but the loss was NaN. An independent backbone-only forward first observed nonfinite values at the input to decoder layer 6's GatedDeltaNet output projection when sampling positions throughout each layer. A complete scan found nonfinite hidden states at 130,431 of the 262,143 prediction positions before the LM head.
 
 Training logs include `sc_correction`, `sc_train_head_mass`, `sc_rollout_head_mass`, `sc_tail_ratio`, `sc_importance_weight`, `train_rollout_kl`, and `train_rollout_logprob_abs_diff`, under the usual `train/` namespace. Small head mass means more of the distribution is approximated by the tail model. Large tail ratios indicate a substantial mismatch in remaining mass.
 For filtered sampling, the head covers the full support, so both head masses and the tail ratio should be approximately one.
