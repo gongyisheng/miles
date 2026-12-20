@@ -13,8 +13,8 @@ the layout's `sum_of_sample_mean`; only the layout knows which rows exist. The l
   gradient. Per-sample tensors stay on the host and reach the device in one copy each; a forward-only pass
   copies its results back without waiting and reads them once, after its last microbatch.
 
-Features that need per-sample tensors (`per_sample`) keep dynamic shapes, so `validate_response_layout_args`
-refuses them at startup with `PaddedRows` instead of letting a run take thousands of compiles.
+Sequence losses read `full_responses` in token order. PaddedRows runs variable-length scans on the host.
+Features that need dynamic per-sample device tensors are refused at startup with `PaddedRows`.
 """
 
 import functools
@@ -34,6 +34,7 @@ except ImportError:  # torch 2.11 has it under its older name, which later versi
 
 from miles import platforms
 from miles.backends.training_utils.data.context_parallel import (
+    all_gather_with_cp,
     allgather_cp_redistribute,
     get_local_response_loss_masks,
     get_sum_of_sample_mean,
@@ -62,8 +63,10 @@ _PADDED_ROWS_ADVANTAGE_ESTIMATORS = ("grpo", "reinforce_plus_plus", "reinforce_p
 _PADDED_ROWS_REQUIREMENTS: dict[str, Callable[[Namespace], bool]] = {
     "--qkv-format thd": lambda args: args.qkv_format == "thd",
     "--pipeline-model-parallel-size 1": lambda args: args.pipeline_model_parallel_size == 1,
-    f"--advantage-estimator in {_PADDED_ROWS_ADVANTAGE_ESTIMATORS}": lambda args: args.advantage_estimator
-    in _PADDED_ROWS_ADVANTAGE_ESTIMATORS,
+    # Only the standard GSPO policy loss needs dynamic per-sample device tensors. SeqSC scans on the host.
+    f"--advantage-estimator in {_PADDED_ROWS_ADVANTAGE_ESTIMATORS} for policy_loss": lambda args: (
+        args.loss_type == "score_centering" or args.advantage_estimator in _PADDED_ROWS_ADVANTAGE_ESTIMATORS
+    ),
 }
 # features whose code reads per-sample tensors, or that PaddedRows does not score
 _UNSUPPORTED_FEATURES: dict[str, Callable[[Namespace], bool]] = {
@@ -116,7 +119,13 @@ class ResponseLayout(Protocol):
         """Per-sample values built from each row's position in its full response -> one row tensor."""
 
     def per_sample(self, rows: torch.Tensor) -> list[torch.Tensor]:
-        """A row tensor back to per-sample values; only the refused features read these."""
+        """A row tensor back to per-sample values, without gathering any CP shards."""
+
+    def full_responses(self, rows: torch.Tensor) -> list[torch.Tensor]:
+        """Gather complete responses in token order, one tensor per sample."""
+
+    def local_rows(self, full_responses: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Place per-token results from complete responses back on this rank's rows."""
 
     def loss_masks(self) -> torch.Tensor:
         """This rank's loss masks on the rows; prompt and padding rows are 0."""
@@ -244,6 +253,21 @@ class PackedSlices:
     def per_sample(self, rows):
         return list(rows.split([mask.size(0) for mask in self.local_loss_masks], dim=0))
 
+    def full_responses(self, rows):
+        # Scoring has already redistributed all-gather CP into the same zigzag layout.
+        return [
+            all_gather_with_cp(local, total, response, self.args.qkv_format, max_length)
+            for local, (total, response, max_length) in zip(self.per_sample(rows), self._cp_lengths(), strict=True)
+        ]
+
+    def local_rows(self, full_responses):
+        return torch.cat(
+            [
+                slice_log_prob_with_cp(full, total, response, self.args.qkv_format, max_length)
+                for full, (total, response, max_length) in zip(full_responses, self._cp_lengths(), strict=True)
+            ]
+        )
+
     def loss_masks(self):
         return torch.cat(self.local_loss_masks, dim=0).to(device=self.device)
 
@@ -338,19 +362,18 @@ class PackedSlices:
     def _sampling_masks(self):
         return get_rollout_sampling_masks(self.batch) if self.args.use_sampling_support_replay else None
 
+    def _cp_lengths(self):
+        responses = self.batch["response_lengths"]
+        max_lengths = self.batch.get("max_seq_lens")
+        if max_lengths is None:
+            max_lengths = [None] * len(responses)
+        return zip(self.batch["total_lengths"], responses, max_lengths, strict=True)
+
     def _local_positions(self) -> list[torch.Tensor]:
         """Per sample, the response position of each of this rank's rows."""
-        args, batch = self.args, self.batch
-        max_seq_lens = batch.get("max_seq_lens")
         return [
-            slice_log_prob_with_cp(
-                torch.arange(response),
-                total,
-                response,
-                args.qkv_format,
-                None if max_seq_lens is None else max_seq_lens[i],
-            )
-            for i, (total, response) in enumerate(zip(batch["total_lengths"], batch["response_lengths"], strict=True))
+            slice_log_prob_with_cp(torch.arange(response), total, response, self.args.qkv_format, max_length)
+            for total, response, max_length in self._cp_lengths()
         ]
 
     @property
@@ -429,6 +452,13 @@ class PaddedRows:
 
     def per_sample(self, rows):
         return list(rows[self.row_index.to(rows.device)].split(self.response_lengths))
+
+    def full_responses(self, rows):
+        # Scoring already gathered the shards. Transfer once to avoid a device compile per response length.
+        return self.per_sample(rows.cpu())
+
+    def local_rows(self, full_responses):
+        return self.rows(full_responses)
 
     def loss_masks(self):
         return self._loss_masks

@@ -38,6 +38,33 @@ class TestRestoredArgumentContracts:
         assert config.score_centering_tis_clip == 2.0
         assert config.score_centering_mis_low == 0.5
         assert config.score_centering_mis_high == 5.0
+        assert config.score_centering_seq_mis_low == 0.9997
+        assert config.score_centering_seq_mis_high == 1.0004
+
+    @pytest.mark.parametrize("estimator", ["grpo", "gspo"])
+    def test_sequence_score_centering_reaches_trainer(self, estimator: str) -> None:
+        config = parse_fsdp_test_config(
+            "--loss-type",
+            "score_centering",
+            "--advantage-estimator",
+            estimator,
+            "--score-centering-is",
+            "seq_mis",
+            "--score-centering-seq-mis-low",
+            "0.97",
+            "--score-centering-seq-mis-high",
+            "1.06",
+            "--rollout-top-logprobs-num",
+            "128",
+            "--rollout-max-response-len",
+            "512",
+        )
+        trainer = compute_trainer_config(config, config.raw_megatron.trainers[0])
+        assert trainer.score_centering_is == "seq_mis"
+        assert trainer.score_centering_seq_mis_low == 0.97
+        assert trainer.score_centering_seq_mis_high == 1.06
+        assert trainer.rollout_max_response_len == 512
+        assert trainer.advantage_estimator == estimator
 
     @pytest.mark.parametrize("argv,expected", [([], None), (["--cp-comm-type", "p2p"], ["p2p"])])
     def test_typed_dsa_distinguishes_omitted_and_explicit_cp(

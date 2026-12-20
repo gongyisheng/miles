@@ -11,6 +11,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from tests.ci.ci_register import register_cpu_ci
+from tests.fast.fixtures.score_centering_fixtures import SINGLE_RESPONSE_LAYOUT
 
 from miles.backends.training_utils.data.context_parallel import (
     get_sum_of_sample_mean,
@@ -31,6 +32,8 @@ register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["algorithm", "precisio
 
 # (total lengths, response lengths, loss masks). Packed samples; the last has no response.
 _PACKED = ([5, 9, 3], [2, 3, 0], [[1, 0], [1, 1, 1], []])
+# The first response spans both ranks and returns to the first rank in the zigzag layout.
+_SEQSC_PACKED = ([11, 10, 3], [9, 6, 0], [[1, 0, 1, 1, 1, 1, 1, 1, 1], [1] * 6, []])
 # One sample whose response lies in the second CP half, so all-gather CP rank 0 scores no row.
 _LATE_RESPONSE = ([9], [2], [[1, 1]])
 
@@ -90,6 +93,7 @@ def _check_loss(
         allgather_cp=layout in ("allgather", "bshd_allgather"),
         true_on_policy_mode=False,
         rollout_temperature=0.7,
+        rollout_max_response_len=8,
         log_probs_chunk_size=2,
         train_backend="megatron",
         backend=Namespace(vocab_size=7),
@@ -97,6 +101,8 @@ def _check_loss(
         score_centering_tis_clip=2.0,
         score_centering_mis_low=0.5,
         score_centering_mis_high=5.0,
+        score_centering_seq_mis_low=0.85,
+        score_centering_seq_mis_high=1.15,
         entropy_coef=0.03,
         observe_training_entropy=True,
         use_kl_loss=use_kl,
@@ -114,6 +120,8 @@ def _check_loss(
     tokens = [torch.randint(0, 7, (total,), generator=generator).to(device) for total in totals]
     masks = [torch.tensor(mask, device=device) for mask in masks]
     advantages = [torch.randn(response, generator=generator).to(device) for response in responses]
+    if mode == "seq_mis":
+        advantages = [mask.float() * (-1 if i else 1) for i, mask in enumerate(masks)]
     distributions = [torch.randn(response, 7, generator=generator).to(device).softmax(-1) for response in responses]
     candidates = [q.topk(3, dim=-1) for q in distributions]
     if replay:
@@ -149,6 +157,10 @@ def _check_loss(
                 head_mask=valid,
                 advantages=advantage,
                 mode=mode,
+                seq_mis_low=args.score_centering_seq_mis_low,
+                seq_mis_high=args.score_centering_seq_mis_high,
+                rollout_max_response_len=args.rollout_max_response_len,
+                layout=SINGLE_RESPONSE_LAYOUT,
             ),
         )
         if replay:
@@ -240,6 +252,8 @@ def _worker(rank: int, rendezvous: str, backend: str) -> None:
         for dtype in (torch.float32, torch.bfloat16):
             _check_selected(tp, dtype, device)
         for layout in ("thd", "bshd", "allgather", "bshd_allgather"):
+            _check_loss(tp, cp, layout, "seq_mis", device, samples=_SEQSC_PACKED)
+            _check_loss(tp, cp, layout, "seq_mis", device, replay=True, use_kl=False, samples=_SEQSC_PACKED)
             for mode in ("none", "tis", "mis"):
                 _check_loss(tp, cp, layout, mode, device)
                 for use_kl in (False, True):

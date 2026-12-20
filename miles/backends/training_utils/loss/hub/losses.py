@@ -4,7 +4,6 @@ from typing import Protocol
 
 import torch
 
-from miles.backends.training_utils.data.context_parallel import all_gather_with_cp
 from miles.backends.training_utils.loss.hub.corrections import truncated_importance_sampling
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy, get_values
 from miles.backends.training_utils.loss.hub.math_utils import (
@@ -161,21 +160,11 @@ def policy_loss_function(
     full_log_probs = None
     full_old_log_probs = None
     if need_full_log_probs:
-        full_log_probs = [
-            all_gather_with_cp(log_prob, total_length, response_length)
-            for log_prob, total_length, response_length in zip(
-                layout.per_sample(log_probs), total_lengths, response_lengths, strict=False
-            )
-        ]
+        full_log_probs = layout.full_responses(log_probs)
         if args.skip_actor_forward_only and not args.use_rollout_logprobs:
             full_old_log_probs = [full_log_prob.detach() for full_log_prob in full_log_probs]
         else:
-            full_old_log_probs = [
-                all_gather_with_cp(old_log_prob, total_length, response_length)
-                for old_log_prob, total_length, response_length in zip(
-                    layout.per_sample(old_log_probs), total_lengths, response_lengths, strict=False
-                )
-            ]
+            full_old_log_probs = layout.full_responses(old_log_probs)
 
     # Compute OPSM mask if enabled
     if args.use_opsm:

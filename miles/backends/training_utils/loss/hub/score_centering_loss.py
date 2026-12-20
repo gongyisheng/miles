@@ -1,4 +1,4 @@
-"""Score centering (arXiv:2609.20807) on a microbatch's response layout, with Miles loss reduction."""
+"""Token and sequence score centering on a microbatch's response layout, with Miles loss reduction."""
 
 from argparse import Namespace
 from collections.abc import Callable
@@ -7,7 +7,7 @@ import torch
 
 from miles.backends.training_utils.data.sampling_mask import rollout_topk_candidate_ids
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
-from miles.backends.training_utils.loss.hub.response_layout import response_layout
+from miles.backends.training_utils.loss.hub.response_layout import ResponseLayout, response_layout
 from miles.backends.training_utils.loss.hub.score_centering import (
     ScoreCenteringInputs,
     score_centering_loss,
@@ -131,7 +131,7 @@ def score_centering_loss_function(
         candidate_ids=layout.rows_at_positions(candidates, fill=-1),
         rollout_head_log_probs=layout.rows_at_positions(head_log_probs),
         ref_log_probs=layout.rows(batch["ref_log_probs"]) if args.use_kl_loss else None,
-        reduce=layout.sum_of_sample_mean,
+        layout=layout,
     )
 
 
@@ -145,13 +145,14 @@ def score_centering_objective(
     candidate_ids: torch.Tensor,
     rollout_head_log_probs: torch.Tensor,
     ref_log_probs: torch.Tensor | None,
-    reduce: Callable[[torch.Tensor], torch.Tensor],
+    layout: ResponseLayout,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The loss and metrics from rows laid out by the caller: per-sample responses or padded microbatch rows.
 
     ``scored`` comes from ``score_candidates``; row tensors are ``[N]`` and candidate tensors ``[N, K]``.
-    ``reduce`` sums a ``[N]`` row value into the step loss the way the caller's layout needs.
+    The layout supplies the full responses for SeqSC and the reducer for all modes.
     """
+    reduce = layout.sum_of_sample_mean
     selected = scored["selected"]
     rollout = torch.where(active, rollout_log_probs.detach(), 0.0)
     advantages = torch.where(active, advantages.detach(), 0.0)
@@ -167,7 +168,11 @@ def score_centering_objective(
             tis_clip=args.score_centering_tis_clip,
             mis_low=args.score_centering_mis_low,
             mis_high=args.score_centering_mis_high,
-        ),
+            seq_mis_low=args.score_centering_seq_mis_low,
+            seq_mis_high=args.score_centering_seq_mis_high,
+            rollout_max_response_len=args.rollout_max_response_len,
+            layout=layout,
+        )
     )
     pg_loss = reduce(token_loss)
     loss, log = _regularization(

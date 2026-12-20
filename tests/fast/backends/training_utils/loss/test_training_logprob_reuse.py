@@ -10,6 +10,7 @@ from tests.ci.ci_register import register_cpu_ci
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
 from miles.backends.training_utils.loss import objective as loss_module
 from miles.backends.training_utils.loss.hub import losses as losses_module
+from miles.backends.training_utils.loss.hub import response_layout
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
 from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.backends.training_utils.loss.objective import compute_advantages_and_returns
@@ -90,9 +91,9 @@ def test_reused_training_log_probs_match_an_explicit_detached_baseline(
         args=args,
     )
 
-    gather_spy = Mock(wraps=losses_module.all_gather_with_cp)
+    gather_spy = Mock(wraps=response_layout.all_gather_with_cp)
     if advantage_estimator == "gspo":
-        monkeypatch.setattr(losses_module, "all_gather_with_cp", gather_spy)
+        monkeypatch.setattr(response_layout, "all_gather_with_cp", gather_spy)
 
     reuse_batch = make_batch(inputs, "policy_loss")
     del reuse_batch["log_probs"]

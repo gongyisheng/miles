@@ -117,7 +117,7 @@ def test_implicit_openai_grammar_constraints_are_rejected(constraint: dict) -> N
         ("score_centering_tis_clip", float("inf")),
         ("score_centering_mis_low", 6),
         ("use_tis", True),
-        ("advantage_estimator", "gspo"),
+        ("advantage_estimator", "ppo"),
         ("recompute_logprobs_via_prefill", True),
         ("sglang_speculative_algorithm", "EAGLE"),
         ("custom_convert_samples_to_train_data_path", "pkg.convert"),
@@ -170,6 +170,45 @@ def test_other_losses_do_not_require_score_centering_router() -> None:
     validate_score_centering_args(
         _args(loss_type="policy_loss", use_session_server="v2", rollout_top_logprobs_num=128, router="sglang")
     )
+
+
+@pytest.mark.parametrize("mode", ["none", "tis", "mis"])
+def test_score_centering_with_gspo_requires_sequence_masking(mode: str) -> None:
+    with pytest.raises(ValueError, match="--advantage-estimator gspo requires --score-centering-is seq_mis"):
+        validate_score_centering_args(_args(advantage_estimator="gspo", score_centering_is=mode))
+
+
+def test_standard_gspo_does_not_require_sequence_masking() -> None:
+    validate_score_centering_args(_args(loss_type="policy_loss", advantage_estimator="gspo"))
+
+
+@pytest.mark.parametrize(
+    "bound,value", [("low", 0), ("low", 1.01), ("low", float("nan")), ("high", 0.99), ("high", float("inf"))]
+)
+def test_seq_mis_rejects_invalid_bounds(bound: str, value: float) -> None:
+    args = _args(
+        score_centering_is="seq_mis", rollout_max_response_len=8, **{f"score_centering_seq_mis_{bound}": value}
+    )
+    with pytest.raises(ValueError, match=f"--score-centering-seq-mis-{bound}"):
+        validate_score_centering_args(args)
+
+
+def test_token_mis_rejects_custom_sequence_bounds() -> None:
+    with pytest.raises(ValueError, match="--score-centering-is seq_mis"):
+        validate_score_centering_args(_args(score_centering_is="mis", score_centering_seq_mis_high=1.1))
+
+
+@pytest.mark.parametrize("rollout_max_response_len", [None, 0, -1])
+def test_seq_mis_requires_positive_rollout_max_response_len(rollout_max_response_len) -> None:
+    with pytest.raises(ValueError, match="--rollout-max-response-len"):
+        validate_score_centering_args(
+            _args(score_centering_is="seq_mis", rollout_max_response_len=rollout_max_response_len)
+        )
+
+
+def test_seqsc_requires_score_centering_loss() -> None:
+    with pytest.raises(ValueError, match="--loss-type score_centering"):
+        validate_score_centering_args(_args(loss_type="policy_loss", score_centering_is="seq_mis"))
 
 
 def test_missing_or_mismatched_probabilities_fail_before_training() -> None:

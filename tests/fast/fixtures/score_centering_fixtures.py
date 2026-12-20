@@ -11,6 +11,20 @@ from miles.rollout.generate_utils.rollout_topk_logprobs import append_rollout_to
 from miles.utils.types import Sample
 
 
+class _SingleResponseLayout:
+    """The dense reference already has all rows of one response in token order."""
+
+    def full_responses(self, rows):
+        return [rows]
+
+    def local_rows(self, full_responses):
+        (rows,) = full_responses
+        return rows
+
+
+SINGLE_RESPONSE_LAYOUT = _SingleResponseLayout()
+
+
 class _Tokenizer:
     def decode(self, tokens: list[int]) -> str:
         return str(tokens)
@@ -22,6 +36,7 @@ def _args(**overrides: object) -> Namespace:
         enable_sample_ownership_checker=False,
         loss_type="score_centering",
         rollout_top_logprobs_num=3,
+        rollout_max_response_len=None,
         rollout_sampling_logprobs_mode="selected",
         use_opd=False,
         use_tis=False,
@@ -44,6 +59,8 @@ def _args(**overrides: object) -> Namespace:
         score_centering_tis_clip=2.0,
         score_centering_mis_low=0.5,
         score_centering_mis_high=5.0,
+        score_centering_seq_mis_low=0.9997,
+        score_centering_seq_mis_high=1.0004,
         rollout_temperature=0.7,
         rollout_top_p=1.0,
         rollout_top_k=-1,

@@ -284,7 +284,10 @@ def _score_centering_args(**overrides):
         score_centering_tis_clip=2.0,
         score_centering_mis_low=0.5,
         score_centering_mis_high=5.0,
+        score_centering_seq_mis_low=0.9997,
+        score_centering_seq_mis_high=1.0004,
         rollout_top_logprobs_num=TOP_K,
+        rollout_max_response_len=None,
         entropy_coef=0.0,
     )
     return _args(**{**defaults, **overrides})
@@ -331,10 +334,14 @@ def test_score_centering_loss_matches(monkeypatch, overrides):
     _assert_both_layouts_match(monkeypatch, score_centering_loss_function, args, _inputs(args), _score_centering_batch)
 
 
-def test_score_centering_loss_matches_with_an_empty_response(monkeypatch):
+@pytest.mark.parametrize("estimator,mode", [("grpo", "none"), ("gspo", "seq_mis")])
+def test_score_centering_loss_matches_with_an_empty_response(monkeypatch, estimator, mode):
     """A sample with no response tokens (e.g. aborted before its first token) scores no rows."""
-    args = _score_centering_args()
+    args = _score_centering_args(advantage_estimator=estimator, score_centering_is=mode, rollout_max_response_len=64)
     inputs = _inputs(args, response_lens=[25, 0, 40])
+    if mode != "none":
+        for i, advantage in enumerate(inputs["advantages"]):
+            advantage.fill_(1 if i else -1)
     _assert_both_layouts_match(monkeypatch, score_centering_loss_function, args, inputs, _score_centering_batch)
 
 
@@ -401,6 +408,9 @@ def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes,
         validate_response_layout_args(_startup_args())
         validate_response_layout_args(_startup_args(context_parallel_size=2))  # PaddedRows gathers the CP rows
         validate_response_layout_args(_startup_args(use_tis=True))
+        validate_response_layout_args(
+            _startup_args(loss_type="score_centering", advantage_estimator="gspo", score_centering_is="seq_mis")
+        )
         # the custom TIS function is never called without --use-tis
         validate_response_layout_args(_startup_args(custom_tis_function_path="pkg.tis"))
         validate_response_layout_args(_startup_args(use_opd=True))  # its advantages and metric are per token
@@ -425,6 +435,13 @@ def _cp_worker(rank: int, world_size: int, port: int) -> None:
         (policy_loss_function, _args(), lambda inputs: _batch(inputs, "policy_loss")),
         (policy_loss_function, _args(entropy_coef=0.0), lambda inputs: _batch(inputs, "policy_loss")),
         (score_centering_loss_function, _score_centering_args(), _score_centering_batch),
+        (
+            score_centering_loss_function,
+            _score_centering_args(
+                advantage_estimator="gspo", score_centering_is="seq_mis", rollout_max_response_len=64
+            ),
+            _score_centering_batch,
+        ),
     ):
         inputs = _inputs(args)
         set_parallel_state(dataclasses.replace(get_parallel_state(), tp=GroupInfo(rank=0, size=1, group=own_group)))

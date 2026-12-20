@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 import torch
-from tests.fast.fixtures.score_centering_fixtures import _args, _Tokenizer, _turn
+from tests.fast.fixtures.score_centering_fixtures import SINGLE_RESPONSE_LAYOUT, _args, _Tokenizer, _turn
 
 from miles.backends.training_utils import parallel
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
@@ -31,9 +31,13 @@ def single_rank(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-@pytest.mark.parametrize("mode", ["none", "tis", "mis"])
+@pytest.mark.parametrize(
+    "estimator,mode", [("grpo", "none"), ("grpo", "tis"), ("grpo", "mis"), ("grpo", "seq_mis"), ("gspo", "seq_mis")]
+)
 @pytest.mark.parametrize("ci_test", [False, True])
-def test_multiturn_wire_dp_split_and_training_gradient(single_rank: None, mode: str, ci_test: bool) -> None:
+def test_multiturn_wire_dp_split_and_training_gradient(
+    single_rank: None, estimator: str, mode: str, ci_test: bool
+) -> None:
     first = _turn([0, 1], [2, 3], [0.5, 0.25])
     second = _turn([0, 1, 2, 3, 6], [4, 5], [0.55, 0.2])
     merged = merge_samples([first, second], _Tokenizer())
@@ -48,7 +52,7 @@ def test_multiturn_wire_dp_split_and_training_gradient(single_rank: None, mode: 
     restored.reward, restored.index = 1.0, 0
     other = deepcopy(restored)
     other.index, other.reward = 1, -0.7
-    args = _args(score_centering_is=mode, ci_test=ci_test)
+    args = _args(advantage_estimator=estimator, score_centering_is=mode, ci_test=ci_test, rollout_max_response_len=8)
     data = convert_samples_to_train_data(args, [restored, other], {}, None, None)
     batch = split_train_data_by_dp_raw(args, data, dp_size=2)[1]
     np.testing.assert_array_equal(batch["rollout_topk_token_ids"][0], restored.rollout_topk_token_ids)
@@ -77,6 +81,8 @@ def test_multiturn_wire_dp_split_and_training_gradient(single_rank: None, mode: 
             head_mask=(ids >= 0) & mask[:, None],
             advantages=mask.float() * -0.7,
             mode=mode,
+            rollout_max_response_len=args.rollout_max_response_len,
+            layout=SINGLE_RESPONSE_LAYOUT,
         ),
     )
     expected = torch.autograd.grad(reduce(reference), reference_logits)[0]
@@ -92,12 +98,16 @@ def test_multiturn_wire_dp_split_and_training_gradient(single_rank: None, mode: 
     assert not metrics["train_rollout_kl"].requires_grad
 
 
+@pytest.mark.parametrize("estimator,mode", [("grpo", "none"), ("gspo", "seq_mis")])
 @pytest.mark.parametrize("per_token", [False, True])
 @pytest.mark.parametrize("recompute", [False, True])
 def test_shared_advantages_loss_scaling_and_regularization(
-    single_rank: None, per_token: bool, recompute: bool
+    single_rank: None, estimator: str, mode: str, per_token: bool, recompute: bool
 ) -> None:
     args = _args(
+        advantage_estimator=estimator,
+        score_centering_is=mode,
+        rollout_max_response_len=8,
         use_rollout_logprobs=True,
         skip_actor_forward_only=False,
         use_opd=False,
@@ -135,6 +145,9 @@ def test_shared_advantages_loss_scaling_and_regularization(
             rollout_head_log_probs=torch.tensor([[np.log(0.5), np.log(0.25)]]),
             head_mask=torch.ones(1, 2, dtype=torch.bool),
             advantages=torch.ones(1),
+            mode=mode,
+            rollout_max_response_len=args.rollout_max_response_len,
+            layout=SINGLE_RESPONSE_LAYOUT,
         ),
     )
     entropy = -(logp.exp() * logp).sum()
