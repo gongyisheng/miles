@@ -69,6 +69,8 @@ class TrainerBackendTraitConfig(BaseConfig):
         reset_arg(parser=parser, name="--lr", type=float, default=1e-6)
         reset_arg(parser=parser, name="--clip-grad", type=float, default=1.0)
         reset_arg(parser=parser, name="--calculate-per-token-loss", action="store_true")
+        # Keep accepting legacy launch commands, including when Megatron registered the flag first.
+        parser._option_string_actions["--calculate-per-token-loss"].help = argparse.SUPPRESS
         reset_arg(parser=parser, name="--no-load-optim", action="store_true")
         reset_arg(parser=parser, name="--no-load-rng", action="store_true")
         reset_arg(

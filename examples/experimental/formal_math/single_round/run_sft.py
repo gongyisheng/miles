@@ -41,7 +41,7 @@ def execute():
         "--rollout-batch-size 128 "
         "--global-batch-size 128 "
         "--loss-type sft_loss "
-        "--calculate-per-token-loss "
+        "--loss-aggregation-level token "
         "--disable-compute-advantages-and-returns "
         "--debug-train-only "
     )

@@ -103,7 +103,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --kl-coef 0.0
   --kl-loss-coef 0.0
   --entropy-coef 0.0
-  --calculate-per-token-loss
+  --loss-aggregation-level token
   --use-tis
   --optimizer adam
   --lr 2e-06

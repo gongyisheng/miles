@@ -213,7 +213,7 @@ def execute(args: ScriptArgs, entry_script: str):
         "--entropy-coef 0 "
         "--eps-clip 0.2 "
         "--eps-clip-high 0.28 "
-        "--calculate-per-token-loss "
+        "--loss-aggregation-level token "
         # One update per rollout: the training forward's detached log-probs are the old policy, so the
         # separate forward-only pass is skipped.
         "--skip-actor-forward-only "

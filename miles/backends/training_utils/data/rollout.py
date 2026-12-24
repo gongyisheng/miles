@@ -96,10 +96,9 @@ def prepare_rollout_data(
     rollout_data["loss_masks"] = [
         torch.tensor(t, dtype=torch.int, device=sample_device) for t in rollout_data["loss_masks"]
     ]
-    if "rollout_mask_sums" in rollout_data:
-        rollout_data["rollout_mask_sums"] = torch.tensor(
-            rollout_data["rollout_mask_sums"], dtype=torch.float32, device=sample_device
-        )
+    for key in ("rollout_mask_sums", "prompt_mask_sums"):
+        if key in rollout_data:
+            rollout_data[key] = torch.tensor(rollout_data[key], dtype=torch.float32, device=sample_device)
     if args.enable_witness:
         seq_witness_ids = rollout_data.pop("seq_witness_ids")
         rollout_data["witness_ids"] = [
@@ -551,6 +550,14 @@ class DataIterator:
         """Reset internal offset to the start and return self."""
         self.offset = 0
         return self
+
+
+def step_prompt_count(args: Namespace, rollout_data: RolloutBatch, step_id: int) -> int | None:
+    """Global count, shared by all microbatches and ranks, including when replaying saved shards."""
+    counts = rollout_data.get("num_prompts")
+    if (args.loss_aggregation_level == "prompt") != (counts is not None):
+        raise ValueError("The training shard's prompt counts do not match --loss-aggregation-level")
+    return counts[step_id] if counts is not None else None
 
 
 def get_num_rollouts(args: Namespace, rollout_data: RolloutBatch, num_steps: int) -> list[int]:

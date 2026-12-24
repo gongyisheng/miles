@@ -117,7 +117,7 @@ def execute():
         "--accumulate-allreduce-grads-in-fp32 "
         "--attention-softmax-in-fp32 "
         "--attention-backend flash "
-        "--calculate-per-token-loss "
+        "--loss-aggregation-level token "
         "--use-miles-router "
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {NUM_GPUS} "

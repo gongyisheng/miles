@@ -180,7 +180,7 @@ def execute(args: ScriptArgs):
             f"--rollout-batch-size {args.rollout_batch_size} "
             f"--global-batch-size {args.rollout_batch_size} "
             "--loss-type sft_loss "
-            "--calculate-per-token-loss "
+            "--loss-aggregation-level token "
             "--disable-compute-advantages-and-returns "
             "--debug-train-only "
         )

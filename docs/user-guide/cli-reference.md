@@ -266,9 +266,21 @@ Sections mirror the launch-script argument groups.
 | `--use-routing-replay` | flag | off | Forward/backward routing consistency. |
 | `--use-rollout-routing-replay` | flag | off | R3 — capture inference-side expert routing and replay it during training. |
 | `--use-rollout-routing-replay-forcing` | flag | off | Session R3 (v1): engines reuse first-computed routes on re-prefill; see [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing). |
-| `--calculate-per-token-loss` | flag | off | Per-token loss reduction. |
+| `--loss-aggregation-level` | enum | `rollout` | Give equal weight to each `token`, `rollout`, or `prompt` in an optimizer step. |
 | `--no-check-for-nan-in-loss-and-grad` | flag | off | Skip NaN/Inf guard (Megatron flag, debug only). |
 | `--true-on-policy-mode` | flag | off | Strict on-policy: reject samples from a prior policy. |
+
+#### Loss aggregation
+
+- `token` averages over unmasked response tokens in the step. For compatibility, each fully masked row adds one to the divisor and zero to the numerator.
+- `rollout` (default) averages the tokens in each rollout, then averages across rollouts. All training rows from one compact rollout share its token count.
+- `prompt` pools the tokens from all rollouts of each prompt, then averages the prompt means. This matches [INTELLECT-4, section 3.4.1](https://www.primeintellect.ai/papers/intellect-4.pdf#page=22). Prompts with no unmasked tokens are excluded. The counts include tokens with zero advantage and are computed before trainer-side importance sampling rejection.
+
+For example, if a prompt produces responses with 10 and 30 unmasked tokens, their weights within that prompt are 25% and 75%. A second prompt with 100 tokens gets the same total weight as the first.
+
+`--global-batch-size` still counts rollouts. A prompt can span microbatches and data-parallel ranks within one step. Choose a batch size that keeps each prompt within a single step. Miles rejects partial prompts at step or trimming boundaries. Prompt aggregation requires the built-in training data converter and loss reducer and is unavailable for multi-LoRA batches.
+
+`--calculate-per-token-loss` is a deprecated alias for `--loss-aggregation-level token`. Combining it with `rollout` or `prompt` raises an error.
 
 ### Optimizer
 

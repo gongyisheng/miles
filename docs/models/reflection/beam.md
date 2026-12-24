@@ -156,7 +156,7 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 
 The adapter's optimizer state stays on the GPUs, so the NVMe flags of 5.3 are dropped, and each weight update sends only the adapter (~8.7 GiB).
 
-Under LoRA, `--calculate-per-token-loss` does not normalize over a step's tokens: miles' Megatron-Bridge LoRA setup does not pass the flag on to the model, so with the recipe's one response per microbatch, each response's loss is averaged over its own tokens, and then over the responses.
+Under LoRA, Miles' Megatron-Bridge setup does not pass the backend setting for `--loss-aggregation-level token` to the model. With this recipe's one response per microbatch, the model averages each response's token losses and then averages over responses.
 
 ## 6. Pairs Well With
 

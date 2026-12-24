@@ -109,6 +109,14 @@ def _run_case(rank: int, world_size: int, port: int, *, prompt_lens: list[int], 
         dist.all_reduce(cp_loss_sum)
         torch.testing.assert_close(cp_loss_sum, base_loss.detach(), rtol=1e-6, atol=1e-6)
 
+        # One prompt spans all responses and both CP ranks. Its full denominator is shared.
+        batch = make_batch(inputs, "sft_loss")
+        batch["prompt_mask_sums"] = torch.full((len(response_lens),), sum(response_lens))
+        prompt_loss, _, _ = loss_function(args, batch, 1, local_logits, num_rollouts=len(response_lens), num_prompts=1)
+        dist.all_reduce(prompt_loss)
+        expected = -torch.cat(base_res["log_probs"]).mean()
+        torch.testing.assert_close(prompt_loss, expected, rtol=1e-6, atol=1e-6)
+
 
 @pytest.mark.parametrize(("name", "prompt_lens", "response_lens"), CASES, ids=[c[0] for c in CASES])
 def test_allgather_cp2_matches_cp1(name: str, prompt_lens: list[int], response_lens: list[int]) -> None:

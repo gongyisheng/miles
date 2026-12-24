@@ -137,7 +137,7 @@ MISC_ARGS=(
    --actor-num-nodes 1
    --actor-num-gpus-per-node ${NUM_GPUS}
    --colocate
-   --calculate-per-token-loss # +fsdp
+   --loss-aggregation-level token # +fsdp
 )
 
 # launch the master node of ray in container

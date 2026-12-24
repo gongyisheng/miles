@@ -1,6 +1,7 @@
 import logging
 from typing import Any
 
+from miles.rollout.reward_shaping import reward_group_segments
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.dp_schedule import DynamicGlobalBatch, TrainParallelConfig, compute_dynamic_global_batch
 from miles.utils.output_store.dropped import record_dropped_samples
@@ -51,6 +52,13 @@ def postprocess_rollout_data(
         if trim_len != len(data):
             if trim_len == 0:
                 raise ValueError(f"Not enough samples {len(data)} for global_batch_size {global_batch_size}")
+            if args.loss_aggregation_level == "prompt":
+                segments = reward_group_segments(args, data, require_prompt_ids=True)
+                if any(rows[0] < trim_len <= rows[-1] for rows in segments):
+                    raise ValueError("--loss-aggregation-level prompt cannot trim part of a prompt")
+                if data[0].group_index is None:
+                    # Keep the positional boundaries, since the trimmed batch no longer has the original size.
+                    metadata["prompt_group_sizes"] = [len(rows) for rows in segments if rows[0] < trim_len]
             origin_data_length = len(data)
             record_dropped_samples(data[trim_len:])
             SampleOwnershipRecorder.log_dropped_groups(args=args, before=data, after=data[:trim_len], reason="trim")

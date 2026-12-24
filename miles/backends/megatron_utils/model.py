@@ -31,7 +31,7 @@ from miles.backends.megatron_utils.lm_head import (
 from miles.backends.megatron_utils.local_weight_checksum import dump_local_weight_checksums
 from miles.backends.megatron_utils.lora.native import wrap_model_provider_with_lora
 from miles.backends.megatron_utils.optimizer_state_reset import reset_optimizer_states
-from miles.backends.training_utils.data.rollout import DataIterator, get_batch
+from miles.backends.training_utils.data.rollout import DataIterator, get_batch, step_prompt_count
 from miles.backends.training_utils.data.sampling_mask import get_rollout_sampling_masks
 from miles.backends.training_utils.loss.objective import loss_function
 from miles.backends.training_utils.metrics.checks import check_grad_norm, check_kl
@@ -483,6 +483,7 @@ def run_forward_backward_pass(
     num_rollouts,
     forward_only=False,
     adapter_slots: BridgeAdapterSlots | None = None,
+    num_prompts: int | None = None,
 ):
     """One pipeline forward/backward pass over the microbatches; no optimizer interaction."""
 
@@ -533,6 +534,7 @@ def run_forward_backward_pass(
                 "witness_ids",
                 "opd_reverse_kl",
                 "rollout_mask_sums",
+                "prompt_mask_sums",
                 "loss_weights",
                 "target_tokens",
                 "sample_indices",
@@ -599,6 +601,7 @@ def run_forward_backward_pass(
             num_microbatches,
             apply_megatron_loss_scaling=True,
             num_rollouts=num_rollouts,
+            num_prompts=num_prompts,
         )
 
     # Forward pass.
@@ -662,7 +665,13 @@ def train_one_step(
         custom_before_train_step_hook(fn_args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
     losses_reduced = run_forward_backward_pass(
-        args, dumper_phase_util, data_iterator, model, num_microbatches, num_rollouts
+        args,
+        dumper_phase_util,
+        data_iterator,
+        model,
+        num_microbatches,
+        num_rollouts,
+        num_prompts=step_prompt_count(args, data_iterator[0].rollout_data, step_id),
     )
     if args.enable_sample_ownership_checker:
         local_consumed_identities = SampleIdentityExtractor.get_consumed_sample_identities(

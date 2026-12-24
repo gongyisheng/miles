@@ -18,10 +18,12 @@ Add these arguments to an existing text-only GRPO training recipe:
 --rollout-top-k -1 \
 --use-rollout-logprobs \
 --disable-grpo-std-normalization \
---calculate-per-token-loss
+--loss-aggregation-level token
 ```
 
 Selecting `--loss-type score_centering` automatically enables `--sglang-enable-fp32-lm-head` for rollouts. This avoids rounding LM-head logits to lower precision before computing sampling probabilities. It can increase serving compute and memory costs, depending on the SGLang version.
+
+For the prompt mean in [INTELLECT-4, section 3.4.1](https://www.primeintellect.ai/papers/intellect-4.pdf#page=22), change the last option to `--loss-aggregation-level prompt`. Miles averages the unmasked response tokens from all rollouts of each prompt, then gives each nonempty prompt equal weight. Keep each prompt's rollouts in one optimizer step. To also use the report's masked importance sampling thresholds, set `--score-centering-is mis --score-centering-mis-low 0.2 --score-centering-mis-high 5`. See the filtered sampling instructions below for exact centering over the sampled support.
 
 Keep reward mean subtraction enabled. Disabling standard-deviation normalization gives the paper's group-centered rewards. This is a separate REINFORCE-style loss: PPO clipping parameters do not apply. Existing batch size and update scheduling still control how many updates consume a rollout batch; choose them explicitly when reproducing an experiment.
 

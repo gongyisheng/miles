@@ -64,6 +64,7 @@ class _Provider(TorchNativeTrainRayActor):
     def __init__(self, *, skip_actor_forward_only: bool = False):
         self.args = SimpleNamespace(
             micro_batch_size=1,
+            loss_aggregation_level="rollout",
             offload_train=False,
             colocate=False,
             debug_rollout_only=False,
@@ -339,9 +340,15 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
             rollout_mask_sums=[torch.tensor(n) for n in (6, 2 if rank == 0 else 0, 6)],
         )
         for per_token in (True, False):
+            actor.args.loss_aggregation_level = "token" if per_token else "rollout"
             actor.args.backend.calculate_per_token_loss = per_token
             iterator = DataIterator(rollout_data, micro_batch_indices=[[0], [1], [2]])
             actor._optimizer_steps(runner, iterator, _NUM_MICROBATCHES, rollout_id=0)
+        # One prompt per step, with both ranks contributing. The masked row adds no tokens.
+        actor.args.loss_aggregation_level = "prompt"
+        rollout_data.update(num_prompts=[1, 1], prompt_mask_sums=torch.tensor([8.0, 8.0, 12.0]))
+        iterator = DataIterator(rollout_data, micro_batch_indices=[[0], [1], [2]])
+        actor._optimizer_steps(runner, iterator, _NUM_MICROBATCHES, rollout_id=0)
 
     samples_per_rank = [_local_samples(r) for r in range(world_size)]
     expected_grads = []
@@ -361,8 +368,13 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     first += sum(_per_token_mean_nll(model, [rows[1]]) for rows in samples_per_rank)
     last = sum(_per_token_mean_nll(model, [rows[2]]) for rows in samples_per_rank)
     expected_grads.extend(torch.autograd.grad(loss, model.weight)[0] for loss in (first / 5, last / 2))
+    prompt_first = _per_token_mean_nll(model, [samples_per_rank[0][0], samples_per_rank[0][1], samples_per_rank[1][0]])
+    prompt_last = _per_token_mean_nll(model, [rows[2] for rows in samples_per_rank])
+    expected_grads.extend(torch.autograd.grad(loss, model.weight)[0] for loss in (prompt_first, prompt_last))
     torch.testing.assert_close(torch.stack(step_grads), torch.stack(expected_grads))
-    assert logged_losses[2:] == pytest.approx([first.item() / 3, last.item() / 2])
+    assert logged_losses[2:] == pytest.approx(
+        [first.item() / 3, last.item() / 2, prompt_first.item(), prompt_last.item()]
+    )
 
 
 @pytest.mark.parametrize("skip", [False, True])
@@ -407,7 +419,7 @@ def test_compile_warmup_preserves_weights_logs_and_timers(step, monkeypatch, ski
     assert Timer().timers == {"train_wait": 1.0}
 
 
-def test_gradients_and_metrics_use_the_step_token_or_rollout_counts():
+def test_gradients_and_metrics_use_the_step_aggregation_level():
     run_multiprocess(_train_one_dp_rank)
 
 

@@ -211,6 +211,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "sample_indices",
                 "rollout_ids",
                 "rollout_mask_sums",
+                "prompt_mask_sums",
                 "rollout_routed_experts",
                 "rollout_indexer_topk",
                 "rollout_sampling_mask_ids",
@@ -224,6 +225,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "num_microbatches",
                 "micro_batch_indices",
                 "num_rollouts",
+                "num_prompts",
                 "num_trained_rollouts",
                 "num_score_only_microbatches",
                 "num_scored_rollouts",
@@ -485,18 +487,19 @@ def log_cpu_memory(rollout_id: int, args: Namespace, label: str) -> None:
 
 
 def aggregate_train_losses(
-    losses_reduced: list[dict[str, list[str] | torch.Tensor]],
+    losses_reduced: list[dict[str, list[str] | torch.Tensor | int]],
     num_rollouts: int | None = None,
 ) -> dict[str, float]:
     """Aggregate loss metrics across micro-batches.
 
     Sums loss values across all micro-batches, performs all-reduce across
-    the data-parallel group, and computes per-sample/token averages.
+    the data-parallel group, and computes per-sample, token, rollout or prompt averages.
 
     Args:
         losses_reduced: List of log_dict from each micro-batch.
-            Each log_dict has format: {"keys": list[str], "values": torch.Tensor}
-        num_rollouts: report per-rollout means — divide every metric by this
+            Each dict contains keys and values. In prompt mode it also carries
+            the global num_prompts divisor for metrics from the loss reducer.
+        num_rollouts: report per-rollout means — divide remaining metrics by this
             step's rollout count (no CP factor; CP-chunked numerators reconstruct
             exactly once under the DP*CP all-reduce). None keeps the legacy
             reduction: divide by the all-reduced ``values[0]`` count, cancelled
@@ -532,8 +535,13 @@ def aggregate_train_losses(
         num_samples_or_tokens = values[0]
         cp_factor = parallel_state.cp.size
 
+    # The prompt count is already global. ESS and OPSM emit sequence statistics outside the loss reducer.
+    num_prompts = losses_reduced[0].get("num_prompts")
     for key, value in zip(keys, values[1:], strict=False):
-        loss_reduced[key] = value * cp_factor / num_samples_or_tokens
+        if num_prompts is not None and key not in ("ess_ratio", "opsm_clipfrac"):
+            loss_reduced[key] = value / max(num_prompts, 1)
+        else:
+            loss_reduced[key] = value * cp_factor / num_samples_or_tokens
 
     return loss_reduced
 

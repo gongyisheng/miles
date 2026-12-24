@@ -21,6 +21,7 @@ def _args(**overrides) -> Namespace:
             "n_samples_per_prompt": 4,
             "rollout_batch_size": 2,
             "advantage_estimator": "grpo",
+            "loss_aggregation_level": "rollout",
             "rewards_normalization": True,
             "grpo_std_normalization": False,
             "enable_sample_ownership_checker": False,

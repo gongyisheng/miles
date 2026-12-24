@@ -197,4 +197,5 @@
 "--actor-num-gpus-per-node"
 "4"
 "--colocate"
-"--calculate-per-token-loss"
+"--loss-aggregation-level"
+"token"

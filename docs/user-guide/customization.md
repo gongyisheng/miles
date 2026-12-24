@@ -246,7 +246,9 @@ def get_pg_loss_reducer(
     ...
 ```
 
-Use case: Dr.GRPO divides by a constant instead of effective token count.
+Miles sets the hook's `calculate_per_token_loss` argument to `True` for `--loss-aggregation-level token` and `False` for `rollout`. Prompt aggregation requires the built-in reducer.
+
+Dr.GRPO uses a constant divisor in place of the effective token count.
 **Reference:** [`examples/experimental/DrGRPO/custom_reducer.py`](https://github.com/radixark/miles/blob/main/examples/experimental/DrGRPO/custom_reducer.py).
 
 ### `--custom-convert-samples-to-train-data-path`

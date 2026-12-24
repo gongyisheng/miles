@@ -170,7 +170,12 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             if self.args.use_rollout_routing_replay
             else None
         )
-        self._compile_warmup_passes(warmup_shard(num_samples, routed_experts_shape=routed_experts_shape))
+        shard = warmup_shard(num_samples, routed_experts_shape=routed_experts_shape)
+        if self.args.loss_aggregation_level == "prompt":
+            # Each synthetic sample is its own prompt.
+            shard["prompt_mask_sums"] = shard["rollout_mask_sums"]
+            shard["num_prompts"] = [self.args.backend.global_batch_size]
+        self._compile_warmup_passes(shard)
         logger.info(f"Compiled the first step's programs in {time.monotonic() - start:.1f} s")
 
     def _step_runner(self):

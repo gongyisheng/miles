@@ -160,7 +160,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --score-centering-is none
   --use-rollout-logprobs
   --disable-grpo-std-normalization
-  --calculate-per-token-loss
+  --loss-aggregation-level token
   --use-rollout-routing-replay
   --update-weights-timeout 3600
   --update-weight-engine-request-timeout 1800

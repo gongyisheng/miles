@@ -77,7 +77,7 @@ def execute():
         "--global-batch-size 16 "
         "--rollout-max-response-len 512 "
         "--loss-type sft_loss "
-        "--calculate-per-token-loss "
+        "--loss-aggregation-level token "
         "--disable-compute-advantages-and-returns "
     )
 

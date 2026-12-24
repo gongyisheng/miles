@@ -129,7 +129,7 @@ more than one dimension.
 | KL | `--use-kl-loss`, `--kl-loss-coef`, `--kl-loss-type` |
 | Clipping | `--eps-clip`, `--eps-clip-high` |
 | Entropy | `--entropy-coef`, `--observe-training-entropy` |
-| Loss reduction | `--calculate-per-token-loss` |
+| Loss reduction | `--loss-aggregation-level` (`token`, `rollout`, `prompt`) |
 | Precision/off-policy safety | `--use-tis` |
 
 Zero-weight KL is recipe-specific. `--use-kl-loss --kl-loss-coef 0.00` still loads the

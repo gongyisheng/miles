@@ -156,6 +156,7 @@ def _make_args(dump_dir: Path, *, num_prompts: int, n_samples_per_prompt: int) -
         use_dynamic_global_batch_size=False,
         use_dynamic_batch_size=False,
         advantage_estimator="grpo",
+        loss_aggregation_level="rollout",
         rewards_normalization=True,
         grpo_std_normalization=True,
         rollout_batch_size=num_prompts,

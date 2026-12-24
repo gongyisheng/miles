@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections import Counter
 from collections.abc import Collection
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from miles.utils.args.runtime import RolloutConfig, TrainerConfig
@@ -35,6 +37,27 @@ class TrainParallelConfig(FrozenStrictBaseModel):
         return self.dp_size * (self.microbatch_group_size_per_vp_stage if (self.vpp_size or 1) > 1 else 1)
 
 
+@dataclass(frozen=True)
+class PromptBatch:
+    """Prompt membership before packing or omitting rows with zero gradient."""
+
+    ids: list[int]
+    mask_sums: list[int]
+
+    @functools.cached_property
+    def _sizes(self) -> Counter[int]:
+        return Counter(self.ids)
+
+    def count_in_step(self, rows: Collection[int]) -> int:
+        sizes = Counter(self.ids[row] for row in rows)
+        if any(size != self._sizes[prompt] for prompt, size in sizes.items()):
+            raise ValueError(
+                "--loss-aggregation-level prompt requires complete prompts in each optimizer step. "
+                "Choose a global batch size that keeps all rollouts of each prompt together."
+            )
+        return len({self.ids[row] for row in rows if self.mask_sums[row] > 0})
+
+
 class DPSchedule(NamedTuple):
     partitions: list[list[int]]  # (num_ranks, num_local_samples): global sample indices
     # (num_ranks, num_local_microbatches, num_samples_in_microbatch): indices into partitions[rank]
@@ -47,6 +70,7 @@ class DPSchedule(NamedTuple):
     num_score_only_microbatches: int
     # rollouts with at least one row in any micro-batch, which the per-rollout rollout/* means average over
     num_scored_rollouts: int
+    num_prompts: list[int] | None = None  # nonempty prompts per optimizer step, across all ranks
 
 
 class DynamicGlobalBatch(NamedTuple):
@@ -105,14 +129,15 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    prompts: PromptBatch | None = None,
     rows_without_gradient: Collection[int] = (),
     score_rows_without_gradient: bool = False,
 ) -> DPSchedule:
     """Compute ``DPSchedule``;
     ``global_batch_size`` counts rollouts, not training samples.
 
-    ``rows_without_gradient`` are samples whose loss cannot change the gradient. They stay in their step's
-    rollout count, which normalizes the loss, and are left out of its micro-batches; with
+    ``rows_without_gradient`` are samples whose loss cannot change the gradient. They still contribute to the
+    step's original rollout and prompt counts, and are left out of its micro-batches. With
     ``score_rows_without_gradient`` they come back as forward-only micro-batches after the last step."""
     dp_size = train_parallel_config.dp_size
     cp_size = train_parallel_config.cp_size
@@ -155,6 +180,7 @@ def build_dp_schedule(
     micro_batch_indices: list[list[list[int]]] = [[] for _ in range(dp_size)]
     num_microbatches: list[int] = []
     num_trained_rollouts: list[int] = []
+    num_prompts = []
     untrained_indices: list[int] = []
 
     step_start = 0
@@ -162,6 +188,9 @@ def build_dp_schedule(
         picked_rollouts = rollout_ids[step_start : step_start + step_num_rollouts]
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
+        if prompts is not None:
+            # A zero advantage can save a forward pass but still counts in the original objective.
+            num_prompts.append(prompts.count_in_step(sample_indices))
         # The token cap is what lets a step be repacked after rows leave it. Rows that each fill a micro-batch
         # can only be split into as many micro-batches as there are rows, so the count stays a multiple of align_to.
         if args.use_dynamic_batch_size:
@@ -264,4 +293,5 @@ def build_dp_schedule(
         num_trained_rollouts=num_trained_rollouts,
         num_score_only_microbatches=num_score_only_microbatches,
         num_scored_rollouts=len({rollout_indices[pos] for partition in partitions for pos in partition}),
+        num_prompts=num_prompts if prompts is not None else None,
     )

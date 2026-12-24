@@ -138,7 +138,7 @@ def execute():
                             num_gpus_per_node=num_gpus,
                             megatron_model_type=MODEL_TYPE,
                         )
-        train_args += "--calculate-per-token-loss "
+        train_args += "--loss-aggregation-level token "
 
 
 if __name__ == "__main__":

@@ -17,6 +17,29 @@ __all__ = ["native_backend_owner_state", "policy_backend_args", "single_token_po
 
 
 class TestBackendLossNormalization:
+    @pytest.mark.parametrize("masked", [True, False])
+    def test_policy_loss_pools_prompt_tokens_before_global_normalization(
+        self, native_backend_owner_state: None, policy_backend_args: Namespace, uneven_policy_batch: dict, masked: bool
+    ) -> None:
+        args, batch = policy_backend_args, uneven_policy_batch
+        args.loss_aggregation_level = "prompt"
+        if masked:
+            for mask in batch["loss_masks"]:
+                mask.zero_()
+        batch["rollout_mask_sums"] = torch.tensor([mask.sum() for mask in batch["loss_masks"]])
+        batch["prompt_mask_sums"] = batch["rollout_mask_sums"].sum().expand(2)
+        logits = torch.zeros((1, 10, 2), requires_grad=True)
+        loss, normalizer, metrics = loss_function(
+            args, batch, 1, logits, num_rollouts=2, num_prompts=0 if masked else 1
+        )
+        # Two tokens with advantage 1 and six with advantage 3 share one prompt.
+        assert loss.item() == pytest.approx(0.0 if masked else -2.5)
+        assert normalizer.item() == 1
+        assert metrics["num_prompts"] == (0 if masked else 1)
+        loss.backward()
+        assert torch.isfinite(logits.grad).all()
+        assert (logits.grad.count_nonzero().item() == 0) is masked
+
     @pytest.mark.parametrize("per_token", [False, True])
     @pytest.mark.parametrize("megatron_scaling", [False, True])
     @pytest.mark.parametrize("dynamic_batch_size", [None, 4])

@@ -83,7 +83,7 @@ def _recipe_train_args(args: W4A16LoraArgs) -> str:
         "--score-centering-is none "
         "--use-rollout-logprobs "
         "--disable-grpo-std-normalization "
-        "--calculate-per-token-loss "
+        "--loss-aggregation-level token "
         # routing replay only: indexer replay ships ~196 KB of top-k per token and cost ~30 min a step
         "--use-rollout-routing-replay "
         "--update-weights-timeout 3600 "

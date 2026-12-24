@@ -60,10 +60,8 @@ def metrics_append(metrics: dict[str, list[torch.Tensor]], key: str, value: torc
 
     Every metrics-dict value is a list of 1D tensor, i.e., [torch.Tensor] with shapes exactly the same as log_probs.
 
-    All metrics will be aggregated and averaged by `sum_of_sample_mean` and divided by DP size automatically
-    - If calculate_per_token_loss=False (default), the final results will first be averaged in each sequence,
-      then across all the sequences in the global batch.
-    - If calculate_per_token_loss=True, the final results will be the mean of all the tokens in the global batch.
+    Metrics use the same --loss-aggregation-level as the loss. The examples below assume
+    one sequence per rollout. Prompt aggregation pools the sequences from each prompt.
 
     No need to specifically handle loss_mask, sum_of_sample_mean automatically ignores statistics where loss_mask = 0.
 
@@ -74,9 +72,9 @@ def metrics_append(metrics: dict[str, list[torch.Tensor]], key: str, value: torc
             [0.1, 0.2, 0.3, 0.4, 0.5],
             [0.6]
         ]
-        When calculate_per_token_loss = False (default):
+        With --loss-aggregation-level rollout (default):
             result = (0.1 + 0.2) / 2 + (0.1 + 0.2 + 0.3 + 0.4 + 0.5) / 5 + (0.6) / 1 = 0.15 + 0.3 + 0.6 = 1.05 / 3 = 0.35
-        When calculate_per_token_loss = True:
+        With --loss-aggregation-level token:
             result = (0.1 + 0.2 + 0.1 + 0.2 + 0.3 + 0.4 + 0.5 + 0.6) / 8 = 2.4 / 8 = 0.3
     For sequence-level metric:
         original sequence lengths = [2, 5, 2]
@@ -86,9 +84,9 @@ def metrics_append(metrics: dict[str, list[torch.Tensor]], key: str, value: torc
             [5, 5, 5, 5, 5],
             [1, 1]
         ]
-        When calculate_per_token_loss = False (default):
+        With --loss-aggregation-level rollout (default):
             result = (2 + 2) / 2 + (5 + 5 + 5 + 5 + 5) / 5 + (1 + 1) / 2 = 2 + 5 + 1 = 8 / 3 = 2.6665
-        Note that for sequence-level, calculating token-level loss is invalid; thus, calculate_per_token_loss should always be False.
+        Use rollout aggregation to give each sequence the same weight.
     """
     if key not in metrics:
         metrics[key] = []

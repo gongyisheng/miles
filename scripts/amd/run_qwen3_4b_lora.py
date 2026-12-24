@@ -189,7 +189,7 @@ def _execute(args: ScriptArgs) -> None:
         "--hidden-dropout 0.0 "
         "--accumulate-allreduce-grads-in-fp32 "
         "--attention-softmax-in-fp32 "
-        "--calculate-per-token-loss "
+        "--loss-aggregation-level token "
         f"--actor-num-nodes {args.num_nodes} "
         f"--actor-num-gpus-per-node {num_gpus} "
         f"--num-gpus-per-node {num_gpus} "

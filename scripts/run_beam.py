@@ -354,7 +354,7 @@ def _algorithm_args() -> list[str]:
             "entropy-coef": 0.0,
         }
     )
-    return values + ["--calculate-per-token-loss", "--use-tis"]
+    return values + ["--loss-aggregation-level", "token", "--use-tis"]
 
 
 def _optimizer_args(

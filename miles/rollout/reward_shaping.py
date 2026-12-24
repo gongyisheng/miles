@@ -32,7 +32,11 @@ def validate_length_penalty_args(args: Namespace) -> None:
 
 
 def reward_group_segments(
-    args: Namespace, samples: list[Sample], prompt_group_sizes: list[int] | None = None
+    args: Namespace,
+    samples: list[Sample],
+    prompt_group_sizes: list[int] | None = None,
+    *,
+    require_prompt_ids: bool = False,
 ) -> list[list[int]]:
     """Return flattened row indices for each prompt, including interleaved batches."""
     if prompt_group_sizes is not None:
@@ -51,11 +55,15 @@ def reward_group_segments(
         for row, sample in enumerate(samples):
             by_prompt.setdefault(int(sample.group_index), []).append(row)
         return list(by_prompt.values())
+    if require_prompt_ids and any(s.group_index is not None or s.rollout_id is not None for s in samples):
+        raise ValueError("--loss-aggregation-level prompt needs group_index on every row or prompt_group_sizes")
     if len(samples) == args.n_samples_per_prompt * args.rollout_batch_size:
         return [
             list(range(start, start + args.n_samples_per_prompt))
             for start in range(0, len(samples), args.n_samples_per_prompt)
         ]
+    if require_prompt_ids:
+        raise ValueError("--loss-aggregation-level prompt cannot infer prompt boundaries from this batch")
     return [list(range(len(samples)))]
 
 

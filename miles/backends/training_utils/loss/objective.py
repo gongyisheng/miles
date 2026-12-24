@@ -11,6 +11,7 @@ from miles.backends.training_utils.loss.hub.logit_processors import get_log_prob
 from miles.backends.training_utils.loss.hub.losses import get_loss_function
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.opd import apply_opd_kl_to_advantages
+from miles.backends.training_utils.loss.hub.response_layout import loss_denominators
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
@@ -164,6 +165,7 @@ def loss_function(
     apply_megatron_loss_scaling: bool = False,
     num_rollouts: int | None = None,
     num_step_tokens: torch.Tensor | None = None,
+    num_prompts: int | None = None,
 ) -> tuple[torch.Tensor, int | torch.Tensor, dict]:
     """Dispatch to the configured loss and rescale for Megatron integration.
 
@@ -184,6 +186,7 @@ def loss_function(
             the loss normalizer; None falls back to the legacy batch/args value.
         num_step_tokens: This step's `count_loss_tokens` (total across DP), the
             per-token loss normalizer without `apply_megatron_loss_scaling`.
+        num_prompts: Global divisor for a prompt-mean step, shared by every microbatch.
 
     Returns:
         Tuple of `(scaled_loss, normalizer, logging_dict)` where:
@@ -197,6 +200,8 @@ def loss_function(
     parallel_state = get_parallel_state()
     num_tokens = count_loss_tokens(batch["loss_masks"])
     num_samples = len(batch["response_lengths"])
+    if (num_prompts is not None) != (batch.get("prompt_mask_sums") is not None):
+        raise ValueError("Prompt aggregation requires both prompt token counts and a step prompt count")
 
     # built on first use: a loss on padded rows reduces with its own row divisors and never needs it
     sum_of_sample_mean = _lazy_reducer(
@@ -207,7 +212,7 @@ def loss_function(
             args.backend.calculate_per_token_loss,
             args.qkv_format,
             batch.get("max_seq_lens", None),
-            denominators=batch.get("rollout_mask_sums", None),
+            denominators=loss_denominators(batch),
         )
     )
 
@@ -244,6 +249,9 @@ def loss_function(
         global_batch_size = batch.get("dynamic_global_batch_size", args.backend.global_batch_size)
     # Tinker losses already carry the client's normalization
     loss_normalizer = 1 if is_multi_lora_enabled(args) else global_batch_size
+    if num_prompts is not None:
+        # A fully masked step has a zero numerator and no active prompts.
+        loss_normalizer = max(num_prompts, 1)
     if not args.backend.calculate_per_token_loss:
         if apply_megatron_loss_scaling:
             loss_parallel_size = (
@@ -268,6 +276,7 @@ def loss_function(
         torch.tensor(num_tokens if args.backend.calculate_per_token_loss else 1, device=logits.device),
         {
             **({"per_datum": per_datum} if per_datum is not None else {}),
+            **({"num_prompts": num_prompts} if num_prompts is not None else {}),
             "keys": list(log.keys()),
             "values": torch.tensor(
                 [num_samples if not args.backend.calculate_per_token_loss else num_tokens] + list(log.values()),

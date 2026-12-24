@@ -92,6 +92,48 @@ def test_multiturn_wire_dp_split_and_training_gradient(single_rank: None, mode: 
     assert not metrics["train_rollout_kl"].requires_grad
 
 
+def test_prompt_mean_score_centering_gradient(single_rank: None) -> None:
+    """Exact support, GRPO centering and MIS with three loss tokens in one prompt and four in the other."""
+    args = _args(
+        loss_aggregation_level="prompt",
+        score_centering_is="mis",
+        score_centering_mis_low=0.2,
+        use_sampling_support_replay=True,
+        rewards_normalization=True,
+        grpo_std_normalization=False,
+        recompute_loss_function=False,
+        global_batch_size=4,
+    )
+    samples = [_turn([0, 1], [2, 3], [0.4, 0.6]) for _ in range(4)]
+    for i, sample in enumerate(samples):
+        sample.index, sample.group_index, sample.reward = i, i // 2, float(i % 2)
+    samples[0].loss_mask = [1, 0]
+    batch = convert_samples_to_train_data(args, samples, {}, None, None)
+    batch.update(
+        total_lengths=[4] * 4,
+        unconcat_tokens=[torch.tensor(s.tokens) for s in samples],
+        loss_masks=[torch.tensor(s.loss_mask) for s in samples],
+        rollout_log_probs=[torch.tensor(s.rollout_log_probs) for s in samples],
+        advantages=[torch.full((2,), reward) for reward in batch["rewards"]],
+        rollout_mask_sums=torch.tensor(batch["rollout_mask_sums"]),
+        prompt_mask_sums=torch.tensor(batch["prompt_mask_sums"]),
+    )
+    logits = torch.randn(1, 16, 8, generator=torch.Generator().manual_seed(7), requires_grad=True)
+    loss, _, _ = loss_function(args, batch, 2, logits, apply_megatron_loss_scaling=True, num_rollouts=4, num_prompts=2)
+
+    # Directly differentiate the importance ratios on the two-token support. Rejected tokens still count.
+    logp = (logits.view(4, 4, 8)[:, 1:3, 2:4] / 0.7).log_softmax(-1)
+    ratio = logp.exp() / torch.tensor([0.4, 0.6])
+    keep = (0.2 <= ratio) & (ratio <= 5.0)
+    sampled = (ratio * keep).diagonal(dim1=1, dim2=2)
+    correction = ((logp.exp() * keep).detach() * logp).sum(-1)
+    token_loss = -torch.tensor([-0.5, 0.5, -0.5, 0.5])[:, None] * (sampled - correction)
+    expected = ((token_loss[0, 0] + token_loss[1].sum()) / 3 + token_loss[2:].mean()) / 2
+    # Megatron divides by the number of microbatches after the loss callback.
+    actual_grad = torch.autograd.grad(loss / 2, logits)[0]
+    torch.testing.assert_close(actual_grad, torch.autograd.grad(expected, logits)[0], atol=2e-6, rtol=2e-6)
+
+
 @pytest.mark.parametrize("per_token", [False, True])
 @pytest.mark.parametrize("recompute", [False, True])
 def test_shared_advantages_loss_scaling_and_regularization(

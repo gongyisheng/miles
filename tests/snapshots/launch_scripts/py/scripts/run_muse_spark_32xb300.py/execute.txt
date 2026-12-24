@@ -117,7 +117,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --entropy-coef 0
   --eps-clip 0.2
   --eps-clip-high 0.28
-  --calculate-per-token-loss
+  --loss-aggregation-level token
   --skip-actor-forward-only
   --use-rollout-routing-replay 
   --optimizer adam

@@ -1,7 +1,10 @@
 import argparse
+from typing import Literal, get_args
 
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
+
+LossAggregationLevel = Literal["token", "rollout", "prompt"]
 
 
 class AlgoConfig(BaseConfig):
@@ -150,6 +153,15 @@ class AlgoConfig(BaseConfig):
             help="KL penalty coefficient for reward shaping. This is applied to the reward signal before advantage calculation."
         ),
     ] = 0.00
+    # Leave omission distinguishable from an explicit rollout until the legacy flag is resolved.
+    loss_aggregation_level: A[
+        LossAggregationLevel | None,
+        Arg(
+            choices=get_args(LossAggregationLevel),
+            type_parser=str,
+            help="Average the loss over tokens, rollouts (default), or prompts in each optimizer step.",
+        ),
+    ] = None
     loss_type: A[
         str,
         Arg(

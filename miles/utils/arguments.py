@@ -1404,6 +1404,24 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
+def _resolve_loss_aggregation(args: argparse.Namespace) -> None:
+    level = args.loss_aggregation_level
+    if args.calculate_per_token_loss:
+        if level not in (None, "token"):
+            raise ValueError(f"--calculate-per-token-loss conflicts with --loss-aggregation-level {level}")
+        logger.warning("--calculate-per-token-loss is deprecated. Use --loss-aggregation-level token.")
+        level = "token"
+    if level == "prompt":
+        if args.custom_pg_loss_reducer_function_path or args.loss_type == "custom_loss":
+            raise ValueError("--loss-aggregation-level prompt requires the built-in loss reducer")
+        if args.custom_convert_samples_to_train_data_path:
+            raise ValueError("--loss-aggregation-level prompt requires the built-in training data converter")
+
+    args.loss_aggregation_level = level or "rollout"
+    # Megatron needs this before its own validation and gradient finalization.
+    args.calculate_per_token_loss = args.loss_aggregation_level == "token"
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
     from miles.backends.training_utils.weight_update.session import weight_update_selector
@@ -1412,6 +1430,7 @@ def miles_validate_args(args):
         logger.warning("--custom-config-path is deprecated; use the custom function's declared CLI arguments instead.")
         _apply_custom_config(args, yaml.safe_load(resolve_file_arg(args.custom_config_path)) or {})
 
+    _resolve_loss_aggregation(args)
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
     validate_weight_transfer_mode(args)

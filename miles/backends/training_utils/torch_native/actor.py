@@ -19,6 +19,7 @@ from miles.backends.training_utils.data.rollout import (
     get_num_rollouts,
     get_rollout_data,
     prepare_rollout_data,
+    step_prompt_count,
 )
 from miles.backends.training_utils.loss.hub.logit_processors import get_rollout_topk_mismatch
 from miles.backends.training_utils.loss.hub.response_layout import response_layout_type
@@ -419,13 +420,23 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
         if "num_rollouts" in data_iterator.rollout_data:
             keys = [*keys, "rollout_mask_sums"]
+        if "num_prompts" in data_iterator.rollout_data:
+            keys = [*keys, "prompt_mask_sums"]
 
         for step_id, (microbatches, step_rollouts) in enumerate(zip(num_microbatches, num_rollouts, strict=True)):
             runner.zero_grad()
             progress = tqdm(range(microbatches), desc="actor_train", disable=dist.get_rank() != 0)
             batches = self._fetch_batches(self.prof.iterate_train_actor(progress), data_iterator, keys)
             losses_reduced = runner.forward_backward_step(
-                batches, partial(_step_loss, args, microbatches, step_rollouts, num_step_tokens[step_id])
+                batches,
+                partial(
+                    _step_loss,
+                    args,
+                    microbatches,
+                    step_rollouts,
+                    num_step_tokens[step_id],
+                    num_prompts=step_prompt_count(args, data_iterator.rollout_data, step_id),
+                ),
             )
             finish_step(step_id, losses_reduced)
         # free the last step's gradients before the log-prob passes and the weight sync hold device memory
@@ -496,7 +507,14 @@ def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[
 
 
 def _step_loss(
-    args, num_microbatches: int, num_rollouts: int, num_step_tokens: torch.Tensor, logits: torch.Tensor, batch: dict
+    args,
+    num_microbatches: int,
+    num_rollouts: int,
+    num_step_tokens: torch.Tensor,
+    logits: torch.Tensor,
+    batch: dict,
+    *,
+    num_prompts: int | None = None,
 ) -> tuple[torch.Tensor, dict]:
     loss, _normalizer, log_dict = loss_function(
         args=args,
@@ -504,6 +522,7 @@ def _step_loss(
         num_microbatches=num_microbatches,
         logits=logits,
         num_rollouts=num_rollouts,
+        num_prompts=num_prompts,
         apply_megatron_loss_scaling=False,
         num_step_tokens=num_step_tokens,
     )

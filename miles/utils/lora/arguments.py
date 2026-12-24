@@ -398,11 +398,9 @@ def validate_multi_lora_args(args: Any) -> None:
         "adapter is never evicted, so the engine could not swap adapters through its LoRA slots. "
         "Drop --sglang-attn-dp-size for multi-LoRA."
     )
-    assert not args.calculate_per_token_loss, (
-        "Multi-LoRA normalizes each sample by its adapter batch "
-        "(sample-mean); per-token loss normalization would make adapter batch weights "
-        "depend on batch contents. Drop --calculate-per-token-loss."
-    )
+    assert (
+        args.loss_aggregation_level == "rollout"
+    ), "Multi-LoRA normalizes each sample by its adapter batch and requires --loss-aggregation-level rollout."
     assert (args.optimizer or "adam").lower() == "adam", (
         "Multi-LoRA requires --optimizer adam: the per-slot SlotOptimizer only "
         f"implements Adam semantics; got --optimizer {args.optimizer}"

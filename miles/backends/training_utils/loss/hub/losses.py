@@ -258,7 +258,7 @@ def policy_loss_function(
     if args.get_mismatch_metrics or args.use_tis:
         # NOTE:
         # `tis_func` may apply rejection-sampling style masking (RS) and return `modified_response_masks`.
-        # We rebuild `sum_of_sample_mean` with those masks to correct denominators for loss/backprop.
+        # Rebuild the reducer to mask the rejected tokens while keeping any precomputed token counts.
         #
         # However, mismatch/TIS/RS metrics (e.g., "truncate_fraction") are often defined over the
         # *pre-RS* valid tokens. If we aggregate metrics with `modified_response_masks`, the rejected
@@ -286,7 +286,7 @@ def policy_loss_function(
             pg_loss, modified_response_masks, tis_metrics = load_function(x)(**tis_kwargs)
 
             # [decouple IS and rejection] modified masks correct the numerator only;
-            # denominators stay the precomputed rollout_mask_sums.
+            # denominators stay the precomputed rollout or prompt token counts.
             sum_of_sample_mean = layout.reducer(modified_response_masks)
         else:
             assert trainer_scored_log_probs is not None, "log_probs must be provided for built-in TIS"

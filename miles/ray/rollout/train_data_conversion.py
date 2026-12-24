@@ -13,7 +13,7 @@ from miles.rollout.reward_shaping import (
 )
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
-from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule, rows_left_out
+from miles.utils.dp_schedule import PromptBatch, TrainParallelConfig, build_dp_schedule, rows_left_out
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.media_refs import has_media
 from miles.utils.object_store import ValueSpec
@@ -56,6 +56,8 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "lineage_output_counts": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_ids": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_mask_sums": ValueSpec(codec="ndarray", dtype="int64"),
+    "prompt_ids": ValueSpec(codec="ndarray", dtype="int64"),
+    "prompt_mask_sums": ValueSpec(codec="ndarray", dtype="int64"),
     "multimodal_train_inputs": ValueSpec(codec="ragged_tensor_dict"),
     "multimodal_inputs": ValueSpec(codec="msgpack_ragged"),
     "prompt": ValueSpec(codec="msgpack_ragged"),
@@ -65,9 +67,11 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "raw_reward": ValueSpec(codec="auto"),
     "total_lengths": ValueSpec(codec="auto"),
     "dynamic_global_batch_size": ValueSpec(codec="auto"),
+    "prompt_group_sizes": ValueSpec(codec="auto"),
     "num_microbatches": ValueSpec(codec="auto"),
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
+    "num_prompts": ValueSpec(codec="auto"),
     "num_trained_rollouts": ValueSpec(codec="auto"),
     "num_score_only_microbatches": ValueSpec(codec="auto"),
     "num_scored_rollouts": ValueSpec(codec="auto"),
@@ -102,11 +106,17 @@ def convert_samples_to_train_data(
             sample.loss_mask = [0] * sample.response_length
         loss_masks.append(sample.loss_mask)
 
+    prompt_segments = None
+    if args.loss_aggregation_level == "prompt":
+        prompt_segments = reward_group_segments(
+            args, samples, metadata.get("prompt_group_sizes"), require_prompt_ids=True
+        )
     raw_rewards, rewards = _post_process_rewards(
         args,
         samples,
         custom_reward_post_process_func=custom_reward_post_process_func,
         prompt_group_sizes=metadata.get("prompt_group_sizes"),
+        prompt_segments=prompt_segments,
     )
 
     assert len(raw_rewards) == len(samples)
@@ -131,7 +141,15 @@ def convert_samples_to_train_data(
 
     train_data["loss_masks"] = loss_masks
 
-    train_data["rollout_mask_sums"] = _compute_rollout_mask_sums(train_data["rollout_ids"], loss_masks)
+    row_tokens = [sum(mask) for mask in loss_masks]
+    train_data["rollout_mask_sums"] = _compute_mask_sums(train_data["rollout_ids"], row_tokens)
+    if prompt_segments is not None:
+        prompt_ids = [0] * len(samples)
+        for prompt_id, rows in enumerate(prompt_segments):
+            for row in rows:
+                prompt_ids[row] = prompt_id
+        train_data["prompt_ids"] = prompt_ids
+        train_data["prompt_mask_sums"] = _compute_mask_sums(prompt_ids, row_tokens)
 
     # overwriting the raw reward
     if samples[0].metadata and "raw_reward" in samples[0].metadata:
@@ -321,21 +339,19 @@ def _get_training_sample_identity_columns(samples: list[Sample]) -> dict[str, li
     }
 
 
-def _compute_rollout_mask_sums(rollout_ids: list[int], loss_masks: list[list[int]]) -> list[int]:
-    """Whole-rollout loss-mask total per sample: every sibling of one rollout carries
-    the sum over all of that rollout's samples, so the loss reducer reconstructs one
-    token-weighted mean per rollout even when siblings land in different micro-batches."""
+def _compute_mask_sums(ids: list[int], row_tokens: list[int]) -> list[int]:
+    """Every row carries its entire rollout or prompt's token count, even across DP or microbatches."""
     totals: dict[int, int] = {}
-    for rid, mask in zip(rollout_ids, loss_masks, strict=True):
-        totals[rid] = totals.get(rid, 0) + sum(mask)
-    return [totals[rid] for rid in rollout_ids]
+    for key, count in zip(ids, row_tokens, strict=True):
+        totals[key] = totals.get(key, 0) + count
+    return [totals[key] for key in ids]
 
 
 def _normalize_rewards_by_rollout(
     args: Any,
     samples: list[Sample],
     raw_rewards: list[float],
-    prompt_group_sizes: list[int] | None,
+    segments: list[list[int]],
     *,
     unshaped_rewards: list[float] | None = None,
 ) -> list[float]:
@@ -344,7 +360,7 @@ def _normalize_rewards_by_rollout(
         return []
 
     normalized_rewards = torch.empty(len(raw_rewards), dtype=torch.float)
-    for prompt_segments in reward_group_segments(args, samples, prompt_group_sizes):
+    for prompt_segments in segments:
         rollout_segment_groups = rollout_segments(samples, prompt_segments)
         shared_rewards: list[float] = []
         for sibling_rows in rollout_segment_groups:
@@ -387,6 +403,8 @@ def _post_process_rewards(
     samples: list[Sample] | list[list[Sample]],
     custom_reward_post_process_func,
     prompt_group_sizes: list[int] | None = None,
+    *,
+    prompt_segments: list[list[int]] | None = None,
 ):
     if (f := custom_reward_post_process_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_reward_post_process_path)
@@ -394,13 +412,18 @@ def _post_process_rewards(
 
     raw_rewards = [sample.get_reward_value(args) for sample in samples]
     rewards = raw_rewards
+    normalize = (
+        args.advantage_estimator in ["grpo", "gspo", "reinforce_plus_plus_baseline"] and args.rewards_normalization
+    )
+    if not normalize and args.length_penalty_coeff <= 0:
+        return raw_rewards, rewards
+    if prompt_segments is None:
+        prompt_segments = reward_group_segments(args, samples, prompt_group_sizes)
     if args.length_penalty_coeff > 0:
-        rewards = apply_length_penalty(
-            args, samples, raw_rewards, reward_group_segments(args, samples, prompt_group_sizes), log_penalties=True
-        )
-    if args.advantage_estimator in ["grpo", "gspo", "reinforce_plus_plus_baseline"] and args.rewards_normalization:
+        rewards = apply_length_penalty(args, samples, raw_rewards, prompt_segments, log_penalties=True)
+    if normalize:
         normalized_rewards = _normalize_rewards_by_rollout(
-            args, samples, rewards, prompt_group_sizes, unshaped_rewards=raw_rewards
+            args, samples, rewards, prompt_segments, unshaped_rewards=raw_rewards
         )
         return raw_rewards, normalized_rewards
 
@@ -467,6 +490,7 @@ def split_train_data_by_dp_scheduled_raw(
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        prompts=PromptBatch(data["prompt_ids"], data["prompt_mask_sums"]) if "prompt_ids" in data else None,
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )
@@ -499,6 +523,8 @@ def split_train_data_by_dp_scheduled_raw(
         shard["num_microbatches"] = schedule.num_microbatches
         shard["micro_batch_indices"] = schedule.micro_batch_indices[rank]
         shard["num_rollouts"] = schedule.num_rollouts
+        if schedule.num_prompts is not None:
+            shard["num_prompts"] = schedule.num_prompts
         shard["num_trained_rollouts"] = schedule.num_trained_rollouts
         shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
         shard["num_scored_rollouts"] = schedule.num_scored_rollouts
@@ -537,6 +563,13 @@ def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[i
     )
 
 
+def _partition_rows(rows: list[int], lengths: list[int], dp_size: int, *, balance: bool) -> list[list[int]]:
+    if not balance:
+        return [rows[i::dp_size] for i in range(dp_size)]
+    partitions = get_seqlen_balanced_partitions([lengths[row] for row in rows], dp_size, equal_size=True)
+    return [[rows[i] for i in partition] for partition in partitions]
+
+
 def split_train_data_by_dp_raw(
     args, data: dict[str, Any], *, dp_size: int, rows_multiple_of: int | None = None
 ) -> list[dict[str, Any]]:
@@ -546,11 +579,25 @@ def split_train_data_by_dp_raw(
     data["total_lengths"] = total_lengths
 
     rows = _rows_of_training_side_schedule(args, data, multiple_of=rows_multiple_of or dp_size)
-    if args.balance_data:
-        partitions = get_seqlen_balanced_partitions([total_lengths[row] for row in rows], dp_size, equal_size=True)
+    num_prompts = None
+    if "prompt_ids" in data:
+        # Trainer-side scheduling slices each rank into equal steps. Balance within a step so a prompt
+        # cannot move across the boundary, and count it before zero-gradient rows leave a single step.
+        prompts = PromptBatch(data["prompt_ids"], data["prompt_mask_sums"])
+        batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
+        if len(total_lengths) % batch_size or batch_size % dp_size:
+            raise ValueError("Trainer-side prompt aggregation requires complete, DP-divisible batches")
+        if not args.use_dynamic_batch_size and (batch_size // dp_size) % args.micro_batch_size:
+            raise ValueError("Trainer-side prompt aggregation requires complete microbatches")
+        partitions = [[] for _ in range(dp_size)]
+        num_prompts = []
+        for start in range(0, len(total_lengths), batch_size):
+            num_prompts.append(prompts.count_in_step(range(start, start + batch_size)))
+            step = _partition_rows(rows[start : start + batch_size], total_lengths, dp_size, balance=args.balance_data)
+            for partition, local in zip(partitions, step, strict=True):
+                partition.extend(local)
     else:
-        partitions = [range(i, len(rows), dp_size) for i in range(dp_size)]
-    partitions = [[rows[i] for i in partition] for partition in partitions]
+        partitions = _partition_rows(rows, total_lengths, dp_size, balance=args.balance_data)
 
     # Multi-LoRA: sort partitions by adapter slot so each microbatch is
     # contiguous-by-slot (required by the per-adapter token-count math).
@@ -559,6 +606,9 @@ def split_train_data_by_dp_raw(
         partitions = [sorted(p, key=lambda i: adapter_slots[i]) for p in partitions]
 
     shards = _package_shards(args, data, partitions)
+    if num_prompts is not None:
+        for shard in shards:
+            shard["num_prompts"] = num_prompts
     if len(rows) < len(total_lengths):
         _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
         logger.info(
@@ -624,6 +674,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "lineage_output_counts",
             "rollout_ids",
             "rollout_mask_sums",
+            "prompt_mask_sums",
             "rollout_log_probs",
             "rollout_topk_token_ids",
             "rollout_topk_lengths",

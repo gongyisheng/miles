@@ -107,7 +107,7 @@ def _reducer(args, batch):
         args.backend.calculate_per_token_loss,
         args.qkv_format,
         None,
-        denominators=batch.get("rollout_mask_sums"),
+        denominators=response_layout.loss_denominators(batch),
     )
 
 
@@ -181,6 +181,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
         dict(calculate_per_token_loss=True),
         dict(rollout_temperature=0.7),
         dict(rollout_mask_sums=True),
+        dict(prompt_mask_sums=True),
         dict(use_tis=True, tis_clip=1.5, tis_clip_low=0.5),
         dict(opd_reverse_kl=True),
     ],
@@ -194,6 +195,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
         "per-token",
         "temp",
         "rollout-mask-sums",
+        "prompt-mask-sums",
         "tis",
         "opd",
     ],
@@ -201,6 +203,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
 def test_policy_loss_matches(monkeypatch, overrides, entropy_coef):
     overrides = dict(overrides)  # shared by both entropy_coef cases
     use_rollout_mask_sums = overrides.pop("rollout_mask_sums", False)
+    use_prompt_mask_sums = overrides.pop("prompt_mask_sums", False)
     use_opd_reverse_kl = overrides.pop("opd_reverse_kl", False)
     args = _args(entropy_coef=entropy_coef, **overrides)
 
@@ -209,6 +212,9 @@ def test_policy_loss_matches(monkeypatch, overrides, entropy_coef):
         if use_rollout_mask_sums:
             # the denominators the rollout fixed before any rejection, here larger than the masks' own sums
             batch["rollout_mask_sums"] = torch.tensor([float(mask.numel()) for mask in batch["loss_masks"]])
+        if use_prompt_mask_sums:
+            a, b, c = (mask.sum() for mask in batch["loss_masks"])
+            batch["prompt_mask_sums"] = torch.stack([a + b, a + b, c]).float()
         if use_opd_reverse_kl:
             # OPD folds the teacher's reverse KL into the advantages beforehand; the loss only reports it
             generator = torch.Generator().manual_seed(1)

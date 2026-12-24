@@ -188,6 +188,12 @@ def validate_response_layout_args(args: Namespace) -> None:
         )
 
 
+def loss_denominators(batch: RolloutBatch) -> list[torch.Tensor] | torch.Tensor | None:
+    """The full prompt or rollout token counts, before any trainer-side rejection masking."""
+    prompts = batch.get("prompt_mask_sums")
+    return prompts if prompts is not None else batch.get("rollout_mask_sums")
+
+
 def response_layout_type(args: Namespace) -> type[ResponseLayout]:
     return PaddedRows if padded_rows_enabled(args) else PackedSlices
 
@@ -308,7 +314,7 @@ class PackedSlices:
             args.backend.calculate_per_token_loss,
             args.qkv_format,
             batch.get("max_seq_lens"),
-            denominators=batch.get("rollout_mask_sums"),
+            denominators=loss_denominators(batch),
         )
 
     def ess_ratio(self, ppo_kl):
@@ -544,13 +550,13 @@ class PaddedRows:
     def _mean_denominators(self, loss_masks: Sequence[torch.Tensor]) -> torch.Tensor:
         """`[T]` divisors that make `(x * loss_masks / d).sum()` reduce like `get_sum_of_sample_mean`.
 
-        A response row gets its sample's `max(loss_mask.sum(), 1)` (or of `rollout_mask_sums`), every other
+        A response row gets its sample, rollout or prompt's loss-token count clamped to at least 1, every other
         row 1; per-token sums divide by 1. Dividing each row, rather than each sample's sum, keeps the gradient
         of every row exactly what the per-sample reduction gives it.
         """
         if self.args.backend.calculate_per_token_loss:
             return torch.ones(self.num_rows, device=self.device)
-        denominators = self.batch.get("rollout_mask_sums")
+        denominators = loss_denominators(self.batch)
         if denominators is None:
             denominators = [mask.sum() for mask in loss_masks]
         per_sample = [
