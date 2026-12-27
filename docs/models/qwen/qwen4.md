@@ -85,6 +85,13 @@ CUDA_DEVICE_MAX_CONNECTIONS=1 CONVERT_KEEP_PP1=1 PYTHONPATH=/root/Megatron-LM \
 The result is ~66 GiB: the trainable weights only, without the PLE table, the vision tower
 and MTP.
 
+### 3.3 BF16 training with FP8 rollouts
+
+For a custom run with `--megatron-to-hf-mode raw`, point `--hf-checkpoint` at
+`Qwen4-35B-A3B-FP8` and `--ref-load` at the matching BF16 Hugging Face directory
+`Qwen4-35B-A3B`. The standard Qwen3.8-Next provider reads the frozen PLE table and its
+hash metadata from the BF16 directory. Miles keeps the FP8 configuration for rollout weight updates.
+
 ## 4. Launch
 
 On one 4-GPU node the launcher starts Ray itself (leave `MILES_SCRIPT_EXTERNAL_RAY` unset):
