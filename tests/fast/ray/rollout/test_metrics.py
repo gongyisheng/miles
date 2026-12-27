@@ -20,6 +20,57 @@ from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
 
+class TestResponseLengthsByOutcome:
+    def test_rollout_uses_training_reward_and_effective_length(self, monkeypatch):
+        args = make_args(reward_key="reward", eval_reward_key="accuracy")
+        samples = [
+            make_sample(index=0, reward={"reward": 1}, response_length=4, loss_mask=[1, 0, 0, 0]),
+            make_sample(index=1, reward={"reward": 0, "accuracy": 1}, response_length=5),
+            make_sample(index=2, reward={"reward": 1}, response_length=2),
+            make_sample(index=3, reward={"reward": 1}, response_length=9),
+            make_sample(index=4, reward={"reward": 0}, response_length=8, status=Sample.Status.TRUNCATED),
+        ]
+        logged = {}
+        monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda _, metrics, **kw: logged.update(metrics))
+
+        log_rollout_data(0, args, samples, None, 1.0)
+
+        assert logged["rollout/response_len/mean"] == 5
+        assert logged["rollout/response_len/mean_succ"] == 4
+        assert logged["rollout/response_len/median_succ"] == 2
+        assert logged["rollout/response_len/mean_fail"] == 6.5
+        assert logged["rollout/response_len/median_fail"] == 6.5
+
+    def test_eval_uses_dataset_scores_including_missing_reward_as_zero(self, monkeypatch):
+        args = make_args(reward_key="reward", eval_reward_key="accuracy")
+        samples = [
+            make_sample(index=i, reward={"reward": 0, "accuracy": score}, response_length=length)
+            for i, (score, length) in enumerate([(1, 4), (0, 1), (None, 2), (0, 9)])
+        ]
+        data = {"aime": {"samples": samples, "rewards": [s.reward["accuracy"] for s in samples]}}
+        monkeypatch.setattr("miles.ray.rollout.metrics.tracking.log", lambda *a, **kw: None)
+
+        logged = log_eval_rollout_data(0, args, data)
+
+        assert logged["eval/aime/response_len/mean_succ"] == 4
+        assert logged["eval/aime/response_len/median_succ"] == 4
+        assert logged["eval/aime/response_len/mean_fail"] == 4
+        assert logged["eval/aime/response_len/median_fail"] == 2
+
+    @pytest.mark.parametrize("reward, present, absent", [(1, "succ", "fail"), (0, "fail", "succ")])
+    def test_empty_outcomes_are_omitted(self, reward, present, absent):
+        samples = [make_sample(reward=reward), make_sample(reward=None), make_sample(reward={"teacher": 1})]
+        out = _compute_metrics_from_samples(make_args(advantage_estimator="ppo"), samples)
+        for stat in ("mean", "median"):
+            assert out[f"response_len/{stat}_{present}"] == 4
+            assert f"response_len/{stat}_{absent}" not in out
+
+    def test_per_trace_eval_rewards_cannot_be_paired_with_individual_rows(self):
+        out = _compute_metrics_from_samples(make_args(), make_samples_grouped(1, 2), eval_rewards=[1])
+        assert out["response_len/mean"] == 4
+        assert not any(k.endswith(("_succ", "_fail")) for k in out)
+
+
 class TestEpisodeResponseLengthMetrics:
     def test_compacted_siblings_are_summed_before_computing_statistics(self):
         samples = [

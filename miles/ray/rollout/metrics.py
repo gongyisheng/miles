@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 
+from miles.rollout.reward_shaping import is_correct_reward
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
@@ -42,7 +43,9 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             rewards = [0.0 if r is None else r for r in rewards]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards) if len(rewards) > 0 else 0.0
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            log_dict |= dict_add_prefix(
+                _compute_metrics_from_samples(args, samples, eval_rewards=rewards), f"eval/{key}/"
+            )
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
@@ -106,13 +109,35 @@ def log_rollout_data(
     tracking.log(args, log_dict, step_key=step_key)
 
 
-def _compute_metrics_from_samples(args, samples):
+def _response_lengths_by_outcome(lengths: list[int], rewards: list[float]) -> dict[str, float]:
+    """Split effective lengths by the same correctness criterion as pass@k."""
+    # Some custom evaluators return one reward per trace but several samples per trace.
+    if len(rewards) != len(lengths):
+        return {}
+
+    buckets: dict[str, list[int]] = {"succ": [], "fail": []}
+    for length, reward in zip(lengths, rewards, strict=True):
+        if isinstance(reward, Number):
+            buckets["succ" if is_correct_reward(reward) else "fail"].append(length)
+
+    metrics = {}
+    for outcome, values in buckets.items():
+        if values:
+            metrics[f"mean_{outcome}"] = np.mean(values).item()
+            metrics[f"median_{outcome}"] = np.median(values).item()
+    return metrics
+
+
+def _compute_metrics_from_samples(args, samples, *, eval_rewards: list[float] | None = None):
     response_lengths = [sample.effective_response_length for sample in samples]
+    # Eval may score a different reward key from the one used for training.
+    rewards = eval_rewards if eval_rewards is not None else [sample.get_reward_value(args) for sample in samples]
 
     log_dict = {}
     log_dict |= _compute_training_sample_metrics(args, samples)
     log_dict |= _compute_episode_response_length_metrics(samples)
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
+    log_dict |= dict_add_prefix(_response_lengths_by_outcome(response_lengths, rewards), "response_len/")
     log_dict |= _compute_zero_std_metrics(args, samples)
     log_dict |= _compute_spec_metrics(args, samples)
     log_dict |= _compute_prefix_cache_metrics(args, samples)
