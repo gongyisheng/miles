@@ -124,8 +124,8 @@ def _weight_map(hf_checkpoint: str) -> dict:
     return _WEIGHT_MAP_CACHE[hf_checkpoint]
 
 
-def _safetensors_slice(path: str, name: str, header_cache: dict) -> tuple[int, int, list[int]]:
-    """Byte range and shape of one tensor, from the safetensors header."""
+def _safetensors_slice(path: str, name: str, header_cache: dict) -> tuple[int, int, list[int], str]:
+    """Byte range, shape and dtype of one tensor, from the safetensors header."""
     if path not in header_cache:
         with open(path, "rb") as f:
             n = struct.unpack("<Q", f.read(8))[0]
@@ -133,7 +133,30 @@ def _safetensors_slice(path: str, name: str, header_cache: dict) -> tuple[int, i
     header, base = header_cache[path]
     meta = header[name]
     start, end = meta["data_offsets"]
-    return base + start, base + end, meta["shape"]
+    return base + start, base + end, meta["shape"], meta["dtype"]
+
+
+def _resolve_ple_checkpoint(hf_checkpoint: str, ref_load: str | None, layer_index: int) -> tuple[str, int]:
+    """Find the BF16 table and its padded shard height before allocating pinned memory."""
+    name = f"model.language_model.layers.{layer_index}.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    # Qwen4 FP8 rollouts also quantize PLE. A BF16 HF reference can supply the
+    # frozen table, which is absent from converted Megatron checkpoints.
+    for checkpoint in (hf_checkpoint, ref_load):
+        if not checkpoint:
+            continue
+        try:
+            filename = _weight_map(checkpoint).get(name)
+        except FileNotFoundError:
+            continue
+        if filename is None:
+            continue
+        _, _, shape, dtype = _safetensors_slice(f"{checkpoint}/{filename}", name, {})
+        if dtype == "BF16":
+            return checkpoint, int(shape[0])
+    raise ValueError(
+        f"PLE requires a BF16 tensor for {name}. Provide a BF16 Hugging Face checkpoint via --ref-load "
+        f"when using quantized rollouts (checked --hf-checkpoint={hf_checkpoint!r}, --ref-load={ref_load!r})."
+    )
 
 
 class Qwen38NextFrozenNGramEmbedding(MegatronModule):
@@ -164,23 +187,22 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
         self.shards_per_rank = self.num_shards // tp_size
         self.shard_ids = list(range(tp_rank * self.shards_per_rank, (tp_rank + 1) * self.shards_per_rank))
 
+        self._hf_checkpoint = getattr(
+            config, "qwen3_8_next_hf_checkpoint", None
+        )  # config-access-exempt: the conversion bridge supplies the shard height without a checkpoint
         self.rows_per_shard = getattr(
             config, "qwen3_8_next_ngram_rows_per_shard", None
         )  # config-access-exempt: the Qwen3.8-Next bridge sets qwen3_8_next_ngram_rows_per_shard only for that model family
-        if self.rows_per_shard is None:
-            hf = getattr(
-                config, "qwen3_8_next_hf_checkpoint", None
-            )  # config-access-exempt: the Qwen3.8-Next bridge sets qwen3_8_next_hf_checkpoint only for that model family
-            if hf is None:
-                raise ValueError(
-                    "PLE shard height unknown: neither qwen3_8_next_ngram_rows_per_shard "
-                    "nor qwen3_8_next_hf_checkpoint is set on the config; deriving it "
-                    "from ngram_vocab_size_base drifts 12 rows/shard."
-                )
-            name = f"model.language_model.layers.{layer_number - 1}.ple.ple_embedding.ngram_embedding.shard_0.weight"
-            index = _weight_map(hf)
-            _, _, shape = _safetensors_slice(f"{hf}/{index[name]}", name, {})
-            self.rows_per_shard = int(shape[0])
+        if self._hf_checkpoint is not None:
+            self._hf_checkpoint, self.rows_per_shard = _resolve_ple_checkpoint(
+                self._hf_checkpoint, config.qwen3_8_next_ple_ref_load, self.hf_layer_index
+            )
+        elif self.rows_per_shard is None:
+            raise ValueError(
+                "PLE shard height unknown: neither qwen3_8_next_ngram_rows_per_shard "
+                "nor qwen3_8_next_hf_checkpoint is set on the config; deriving it "
+                "from ngram_vocab_size_base drifts 12 rows/shard."
+            )
         self.row_start = self.shard_ids[0] * self.rows_per_shard
         self.row_end = (self.shard_ids[-1] + 1) * self.rows_per_shard
 
@@ -191,9 +213,6 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
             pin_memory=True,
         )
         self._loaded = False
-        self._hf_checkpoint = getattr(
-            config, "qwen3_8_next_hf_checkpoint", None
-        )  # config-access-exempt: the Qwen3.8-Next bridge sets qwen3_8_next_hf_checkpoint only for that model family
 
         self.register_buffer("layer_multipliers", torch.zeros(self.ngram_size, dtype=torch.long), persistent=False)
         self.register_buffer("ngram_heads_vocab_sizes", torch.zeros(heads, dtype=torch.long), persistent=False)
@@ -210,7 +229,7 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
         for buf_name in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
             name = f"{prefix}.{buf_name}"
             path = f"{hf_checkpoint}/{index[name]}"
-            start, end, shape = _safetensors_slice(path, name, cache)
+            start, end, shape, _ = _safetensors_slice(path, name, cache)
             with open(path, "rb") as f:
                 f.seek(start)
                 raw = f.read(end - start)
@@ -227,14 +246,19 @@ class Qwen38NextFrozenNGramEmbedding(MegatronModule):
         for i, shard_id in enumerate(self.shard_ids):
             name = f"{prefix}.ngram_embedding.shard_{shard_id}.weight"
             path = f"{hf_checkpoint}/{index[name]}"
-            start, end, shape = _safetensors_slice(path, name, cache)
+            start, end, shape, dtype = _safetensors_slice(path, name, cache)
             rows = i * self.rows_per_shard
-            dst = self.table[rows : rows + shape[0]]
-            assert tuple(dst.shape) == tuple(shape), f"{name}: {tuple(dst.shape)} vs {shape}"
+            dst = self.table[rows : rows + self.rows_per_shard]
+            if dtype != "BF16" or list(dst.shape) != shape or end - start != dst.nbytes:
+                raise ValueError(
+                    f"{name} in {path}: expected BF16 {list(dst.shape)} ({dst.nbytes} bytes), "
+                    f"got {dtype} {shape} ({end - start} bytes)"
+                )
             with open(path, "rb") as f:
                 f.seek(start)
                 mv = memoryview(dst.view(torch.uint8).reshape(-1).numpy())  # type: ignore[arg-type]
-                f.readinto(mv)
+                if f.readinto(mv) != mv.nbytes:
+                    raise EOFError(f"Incomplete PLE tensor {name} in {path}")
 
         self._loaded = True
 
